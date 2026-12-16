@@ -300,7 +300,7 @@ def _render_ultimos_servicos(
         if tabela.empty:
             st.info("Nenhuma OS da filial registrada para a seleção atual.")
             return
-        st.dataframe(tabela, use_container_width=True, hide_index=True)
+        st.dataframe(tabela, width="stretch", hide_index=True)
 
 
 def render_manutencao_filial_teste(df_servicos_oracle: pd.DataFrame) -> None:

@@ -1969,7 +1969,7 @@ def render_graficos_analise_falhas(df_os: pd.DataFrame) -> None:
             showlegend=False,
             margin={"l": 8, "r": 8, "t": 8, "b": 8},
         )
-        st.plotly_chart(_estilizar_figura(fig_status), use_container_width=True)
+        st.plotly_chart(_estilizar_figura(fig_status), width="stretch")
 
     with col_top, st.container(border=True):
         st.markdown(

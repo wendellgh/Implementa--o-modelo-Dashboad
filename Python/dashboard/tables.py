@@ -42,7 +42,7 @@ def render_tabela_resumo(df_resumo: pd.DataFrame) -> None:
         df_view = df_resumo.sort_values("percentual_recalculado", ascending=False)
         st.dataframe(
             _estilizar_dataframe(df_view),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -53,7 +53,7 @@ def render_tabela_evolucao(df_evolucao: pd.DataFrame) -> None:
         df_view = df_evolucao.sort_values(["mes", "equipamento"])
         st.dataframe(
             _estilizar_dataframe(df_view),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -71,7 +71,7 @@ def render_tabela_detalhe(df_filtrado: pd.DataFrame) -> None:
         df_view = df_view.sort_values("data_ref", ascending=False)
         st.dataframe(
             _estilizar_dataframe(df_view),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -91,7 +91,7 @@ def render_servicos_executados(filtrados: pd.DataFrame) -> None:
         df_view = df_view.sort_values("data_ref", ascending=False)
         st.dataframe(
             _estilizar_dataframe(df_view),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -168,7 +168,6 @@ def render_os_fora_criterio(df_os: pd.DataFrame | None) -> None:
         )
         st.dataframe(
             _estilizar_dataframe(df_view),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
-

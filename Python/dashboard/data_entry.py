@@ -228,7 +228,7 @@ def _render_ultimas_entradas(
             st.info("Sem entradas anteriores para a selecao atual.")
             return
 
-        st.dataframe(tabela, use_container_width=True, hide_index=True)
+        st.dataframe(tabela, width="stretch", hide_index=True)
 
 
 def _calcular_percentual(qtd: int, frota: int) -> float:
@@ -450,7 +450,7 @@ def render_entrada_dados(df_base: pd.DataFrame) -> None:
         with st.expander("Operadoras do contrato", expanded=False):
             st.dataframe(
                 _montar_tabela_operadoras(df_contrato),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -481,7 +481,7 @@ def render_entrada_dados(df_base: pd.DataFrame) -> None:
         with st.expander("Equipamentos da operadora", expanded=False):
             st.dataframe(
                 _montar_tabela_equipamentos(df_operadora),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 

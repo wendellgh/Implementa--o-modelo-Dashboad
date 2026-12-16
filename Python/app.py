@@ -272,7 +272,7 @@ def render_consulta_destboad_oracle() -> None:
             st.caption(f"CSV bruto salvo em: {CSV_DESTBOAD_BRUTO}")
             st.caption(f"CSV para carga salvo em: {CSV_SERVICOS_EXECUTADOS}")
 
-            st.dataframe(df_servicos.head(100), use_container_width=True)
+            st.dataframe(df_servicos.head(100), width="stretch")
 
             if carregar_apos_consulta:
                 total_carregado = carregar_servicos_executados_csv(
@@ -501,7 +501,7 @@ def render_consulta_filial_mg() -> None:
             st.caption(f"CSV salvo em: {DEFAULT_OS_BHZ_CSV}")
             st.dataframe(
                 df_os_bhz.head(100),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
             st.download_button(

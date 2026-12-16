@@ -2,6 +2,8 @@ import os
 
 import oracledb
 from dotenv import load_dotenv
+from sqlalchemy import create_engine
+from sqlalchemy.engine import URL
 
 try:
     import streamlit as st
@@ -9,10 +11,11 @@ try:
 except ImportError:
     st = None
 
-
 load_dotenv()
 
 _ORACLE_CLIENT_INICIADO = False
+_ORACLE_ENGINE = None
+
 WINDOWS_ORACLE_CLIENT_LIB_DIR = r"C:\oracle\instantclient_19_32"
 
 
@@ -21,11 +24,15 @@ def _get_secret_value(path: str) -> str | None:
         return None
 
     parts = path.split(".")
+
     try:
         current = st.secrets
+
         for part in parts:
             current = current[part]
+
         return str(current)
+
     except (KeyError, TypeError, StreamlitSecretNotFoundError):
         return None
 
@@ -36,6 +43,7 @@ def _first_non_empty(*values: str | None) -> str | None:
             continue
 
         text = str(value).strip()
+
         if text:
             return text
 
@@ -66,7 +74,8 @@ def _get_oracle_config() -> dict[str, str | None]:
             os.getenv("ORACLE_USER"),
         ),
         "password": _first_non_empty(
-            _get_secret_value("oracle.password") or _get_secret_value("ORACLE_PASSWORD"),
+            _get_secret_value("oracle.password")
+            or _get_secret_value("ORACLE_PASSWORD"),
             os.getenv("ORACLE_PASSWORD"),
         ),
         "host": _first_non_empty(
@@ -94,6 +103,7 @@ def iniciar_oracle_client() -> None:
         return
 
     client_lib_dir = _get_oracle_config()["client_lib_dir"]
+
     if not client_lib_dir:
         return
 
@@ -103,50 +113,83 @@ def iniciar_oracle_client() -> None:
         )
 
     client_library = "oci.dll" if os.name == "nt" else "libclntsh.so"
-    client_library_path = os.path.join(client_lib_dir, client_library)
+
+    client_library_path = os.path.join(
+        client_lib_dir,
+        client_library,
+    )
+
     if not os.path.exists(client_library_path):
         raise FileNotFoundError(
             f"Biblioteca do Oracle Instant Client nao encontrada: {client_library_path}"
         )
 
     oracledb.init_oracle_client(lib_dir=client_lib_dir)
+
     _ORACLE_CLIENT_INICIADO = True
+
+
+def _validar_config_oracle(cfg: dict) -> None:
+    campos_obrigatorios = [
+        "user",
+        "password",
+        "host",
+        "service_name",
+    ]
+
+    for campo in campos_obrigatorios:
+        if not cfg.get(campo):
+            raise ValueError(
+                f"ORACLE_{campo.upper()} nao foi configurado em Secrets ou variavel de ambiente"
+            )
 
 
 def get_oracle_connection():
     iniciar_oracle_client()
 
     cfg = _get_oracle_config()
-    user = cfg["user"]
-    password = cfg["password"]
-    host = cfg["host"]
-    port = cfg["port"]
-    service_name = cfg["service_name"]
 
-    if not user:
-        raise ValueError(
-            "ORACLE_USER nao foi configurado em Secrets ou variavel de ambiente"
-        )
+    _validar_config_oracle(cfg)
 
-    if not password:
-        raise ValueError(
-            "ORACLE_PASSWORD nao foi configurado em Secrets ou variavel de ambiente"
-        )
-
-    if not host:
-        raise ValueError(
-            "ORACLE_HOST nao foi configurado em Secrets ou variavel de ambiente"
-        )
-
-    if not service_name:
-        raise ValueError(
-            "ORACLE_SERVICE_NAME nao foi configurado em Secrets ou variavel de ambiente"
-        )
-
-    dsn = oracledb.makedsn(host, int(str(port)), service_name=service_name)
+    dsn = oracledb.makedsn(
+        cfg["host"],
+        int(str(cfg["port"])),
+        service_name=cfg["service_name"],
+    )
 
     return oracledb.connect(
-        user=user,
-        password=password,
+        user=cfg["user"],
+        password=cfg["password"],
         dsn=dsn,
     )
+
+
+def get_oracle_engine():
+    global _ORACLE_ENGINE
+
+    if _ORACLE_ENGINE is not None:
+        return _ORACLE_ENGINE
+
+    iniciar_oracle_client()
+
+    cfg = _get_oracle_config()
+
+    _validar_config_oracle(cfg)
+
+    url = URL.create(
+        drivername="oracle+oracledb",
+        username=cfg["user"],
+        password=cfg["password"],
+        host=cfg["host"],
+        port=int(str(cfg["port"])),
+        query={
+            "service_name": cfg["service_name"],
+        },
+    )
+
+    _ORACLE_ENGINE = create_engine(
+        url,
+        pool_pre_ping=True,
+    )
+
+    return _ORACLE_ENGINE

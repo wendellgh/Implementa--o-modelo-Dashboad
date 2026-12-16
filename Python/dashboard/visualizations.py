@@ -440,7 +440,7 @@ def _render_grafico_drill_down(
 
     return st.plotly_chart(
         fig,
-        use_container_width=True,
+        width="stretch",
         key=chave,
         on_select="rerun",
         selection_mode="points",
@@ -459,7 +459,7 @@ def _render_tabela_drill_down(df: pd.DataFrame) -> None:
         df_view = df_view.sort_values("data_ref", ascending=False)
 
     st.subheader("Dados filtrados")
-    st.dataframe(df_view, use_container_width=True, hide_index=True)
+    st.dataframe(df_view, width="stretch", hide_index=True)
 
 
 def render_drill_down(df: pd.DataFrame) -> None:
@@ -493,13 +493,13 @@ def render_drill_down(df: pd.DataFrame) -> None:
                 "⬅ Voltar",
                 disabled=nivel == DRILL_NIVEL_CONTRATOS,
                 on_click=_voltar_drill_down,
-                use_container_width=True,
+                width="stretch",
             )
         with col_reiniciar:
             st.button(
                 "🔄 Reiniciar Drill Down",
                 on_click=_reiniciar_drill_down,
-                use_container_width=True,
+                width="stretch",
             )
 
         if nivel == DRILL_NIVEL_CONTRATOS:
@@ -683,7 +683,7 @@ def _render_ranking_drill_down_os(
     )
     fig = _estilizar_figura(fig)
 
-    parametros = {"use_container_width": True, "key": chave}
+    parametros = {"width": "stretch", "key": chave}
     if permitir_selecao:
         parametros.update(on_select="rerun", selection_mode="points")
     return st.plotly_chart(fig, **parametros)
@@ -739,14 +739,14 @@ def render_drill_down_os(
                 key="os_drill_down_voltar",
                 disabled=nivel == OS_DRILL_NIVEL_OPERADORAS,
                 on_click=_reiniciar_drill_down_os,
-                use_container_width=True,
+                width="stretch",
             )
         with coluna_reiniciar:
             st.button(
                 "🔄 Reiniciar",
                 key="os_drill_down_reiniciar",
                 on_click=_reiniciar_drill_down_os,
-                use_container_width=True,
+                width="stretch",
             )
 
         st.caption(
@@ -840,7 +840,7 @@ def _render_manutencao_por_categoria_chart(
     fig_manutencao.update_layout(margin={"b": 85})
     st.plotly_chart(
         fig_manutencao,
-        use_container_width=True,
+        width="stretch",
     )
 
 
@@ -906,7 +906,7 @@ def _render_manutencao_operadora_chart(
     fig_operadora.update_coloraxes(showscale=False)
     fig_operadora = _estilizar_figura(fig_operadora)
     fig_operadora.update_layout(margin={"b": 95}, showlegend=False)
-    st.plotly_chart(fig_operadora, use_container_width=True)
+    st.plotly_chart(fig_operadora, width="stretch")
 
 
 def _render_equipamentos_operadora_chart(
@@ -1010,7 +1010,7 @@ def _render_equipamentos_operadora_chart(
         },
     )
     fig_equipamentos.update_xaxes(rangemode="tozero")
-    st.plotly_chart(fig_equipamentos, use_container_width=True)
+    st.plotly_chart(fig_equipamentos, width="stretch")
 
 
 def render_analise_operadora_charts(
@@ -1064,7 +1064,7 @@ def render_dashboard_charts(
         )
         _mostrar_rotulos_barras(fig_ranking, "%{text:.0f}")
         fig_ranking.update_coloraxes(showscale=False)
-        st.plotly_chart(_estilizar_figura(fig_ranking), use_container_width=True)
+        st.plotly_chart(_estilizar_figura(fig_ranking), width="stretch")
 
     with col_top_2, st.container(border=True):
         if df_servicos_resumo is None:
@@ -1130,7 +1130,7 @@ def render_dashboard_charts(
             fig_mensal.update_coloraxes(showscale=False)
             limite_y_mensal = max(5, manutencao_mensal["total_qtd"].max() * 1.18)
             fig_mensal.update_yaxes(range=[0, limite_y_mensal])
-            st.plotly_chart(_estilizar_figura(fig_mensal), use_container_width=True)
+            st.plotly_chart(_estilizar_figura(fig_mensal), width="stretch")
 
     st.markdown("<hr>", unsafe_allow_html=True)
     st.markdown(
@@ -1190,7 +1190,7 @@ def render_dashboard_charts(
             percentual_frota["percentual_qtd_x_frota"].max() * 1.15,
         )
         fig_percentual.update_yaxes(range=[0, limite_y], dtick=2)
-        st.plotly_chart(_estilizar_figura(fig_percentual), use_container_width=True)
+        st.plotly_chart(_estilizar_figura(fig_percentual), width="stretch")
 
     with col_anual_2, st.container(border=True):
         if df_equipamentos_contrato.empty:
@@ -1214,7 +1214,7 @@ def render_dashboard_charts(
             fig_contrato.update_coloraxes(showscale=False)
             st.plotly_chart(
                 _estilizar_figura(fig_contrato),
-                use_container_width=True,
+                width="stretch",
             )
 
 
@@ -1235,7 +1235,7 @@ def render_resumo_chart(df_resumo: pd.DataFrame) -> None:
         )
         _mostrar_rotulos_barras(fig, "%{text:.2f}%")
         fig.update_coloraxes(showscale=False)
-        st.plotly_chart(_estilizar_figura(fig), use_container_width=True)
+        st.plotly_chart(_estilizar_figura(fig), width="stretch")
 
 
 def render_frota_contrato_chart(df_frota_contrato: pd.DataFrame) -> None:
@@ -1271,7 +1271,7 @@ def render_frota_contrato_chart(df_frota_contrato: pd.DataFrame) -> None:
         )
         _mostrar_rotulos_barras(fig, "%{text:.0f}")
         fig.update_coloraxes(showscale=False)
-        st.plotly_chart(_estilizar_figura(fig), use_container_width=True)
+        st.plotly_chart(_estilizar_figura(fig), width="stretch")
 
 
 def render_servicos_executados_chart(
@@ -1313,6 +1313,6 @@ def render_servicos_executados_chart(
 
     if usar_container:
         with st.container(border=True):
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
     else:
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")

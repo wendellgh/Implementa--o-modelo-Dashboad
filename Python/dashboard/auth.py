@@ -297,7 +297,7 @@ def render_login() -> dict[str, Any]:
             )
             usuario = st.text_input("Usuario")
             senha = st.text_input("Senha", type="password")
-            enviar = st.form_submit_button("Entrar", type="primary", use_container_width=True)
+            enviar = st.form_submit_button("Entrar", type="primary", width="stretch")
 
         if enviar:
             if autenticar_usuario(usuario, senha):
