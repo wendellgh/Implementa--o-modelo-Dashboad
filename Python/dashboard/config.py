@@ -8,42 +8,64 @@ PAGE_CONFIG = {
 APP_TITLE = "Relatório de Manutenção das Filiais"
 SERVICOS_MANUTENCAO_FILIAL_LABEL = "Serviços Executados – Manutenção Filial"
 
-MENU_ITEMS = [
-    "Dashboard",
-    "Resumo",
-    "Análise por Operadora",
-    "Tabela",
-    "Contando Frota - Teste",
-    "Serviços Executados - Teste",
-    "Análise de Falhas",
-    "Dados da Manutenção - Oracle",
-    "Consulta Filial MG",
-]
+ENTRADA_DADOS_MENU_ITEM = " Importação de Dados"
+MANUTENCAO_FILIAL_MENU_ITEM = SERVICOS_MANUTENCAO_FILIAL_LABEL
+ORACLE_DESTBOAD_MENU_ITEM = "Consulta Dados da Manutenção - SIGA"
+CONSULTA_FILIAL_MG_MENU_ITEM = "Consulta Filial MG"
+ANALISE_FALHAS_MENU_ITEM = "Análise de Falhas"
+DASHBOARD_2_MENU_ITEM = "Dashboard 2"
+CONTANDO_FROTA_MENU_ITEM = "Contando Frota - Teste"
+SERVICOS_EXECUTADOS_MENU_ITEM = "Serviços Executados - Teste"
+
+STATUS_ENCERRADO = "ENCERRADO"
+STATUS_ORCAMENTO = "ORCAMENTO"
+STATUS_VAZIO = "SEM STATUS"
+ROTULOS_STATUS_OS = {
+    STATUS_ENCERRADO: "Encerrado",
+    STATUS_ORCAMENTO: "Orçamento",
+    "ANALISE": "Em análise",
+    "EM ABERTO": "Em aberto",
+    STATUS_VAZIO: "Sem status",
+}
 
 PERFIL_ADMIN = "admin"
 PERFIL_USUARIO = "usuario"
 
+# Hashes das senhas iniciais. Para trocar uma senha sem alterar o codigo, defina
+# DASHBOARD_SENHA_HASH_<USUARIO> no .env (gere com scripts/gerar_senha.py).
 USUARIOS_APP = {
     "admin": {
-        "senha": "admin123",
+        "senha_hash": (
+            "scrypt:16384:8:5:TqP-mSfg2JYxi1UbpUNiaw==:"
+            "20MP8vvpsFZ2HpDADL3zWhNmkDNbkiAHXRrdp60qvrg="
+        ),
         "nome": "Administrador",
         "perfil": PERFIL_ADMIN,
         "prioridade": 100,
     },
     "usuario": {
-        "senha": "usuario123",
-        "nome": "Usuario Padrao",
+        "senha_hash": (
+            "scrypt:16384:8:5:hf1L8Z_0T-YT_Ofy2sqqOA==:"
+            "Tpb0OYdaYQM-bRLo-JNPiNEtEo9D2M6MsFcvb8d8mPA="
+        ),
+        "nome": "Usuário Padrão",
         "perfil": PERFIL_USUARIO,
         "prioridade": 10,
     },
     "wendell": {
-        "senha": "201915",
+        "senha_hash": (
+            "scrypt:16384:8:5:j9CRgpovsKH8YJSCyvg21g==:"
+            "5ZH1KLDzNQjJhfT3QbJVCscwESVCVhUdZ9tMu_wu9OI="
+        ),
         "nome": "Wendell Mendes - Master",
         "perfil": PERFIL_ADMIN,
         "prioridade": 100,
     },
     "ednei": {
-        "senha": "000000",
+        "senha_hash": (
+            "scrypt:16384:8:5:78Rzb9FTpTQzntYDdid3tg==:"
+            "r3H38Xj4q4z6n6F3qtj8KpUf1KGIvnoPBFaAt9nqyTQ="
+        ),
         "nome": "Ednei",
         "perfil": PERFIL_ADMIN,
         "prioridade": 100,

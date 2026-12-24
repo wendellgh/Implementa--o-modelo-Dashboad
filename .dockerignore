@@ -1,9 +1,15 @@
 .git
+.env
+**/.env
 .venv
+.virtual_*
 .agents
 .devcontainer
 .vscode
 **/__pycache__/
 **/*.pyc
+**/.ruff_cache/
 *.sql
+*.log
+backups/
 Importacoes/

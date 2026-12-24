@@ -6,16 +6,26 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from difflib import SequenceMatcher
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from Oracle.arquivo_destboad import (
+    CSV_DESTBOAD_BRUTO,
+    ORACLE_DIR,
+    ArquivoDestboadError,
+)
 
 from dashboard.auth import usuario_eh_admin
+from dashboard.data import carregar_destboad_bruto
+from dashboard.filters import indice_mes, normalizar_mes_sessao
 from dashboard.pracas import enriquecer_dataframe_contratos, enriquecer_dataframe_pracas
-from dashboard.styles import tema_claro_ativo
+from dashboard.servicos_executados_schema import converter_datas_servicos
+from dashboard.utils_otimizacoes import formatar_inteiro, formatar_mes
+from dashboard.visualizations import estilizar_figura
 
 STATUS_COMPATIVEL = "Compatível"
 STATUS_PARCIAL = "Parcial"
@@ -39,10 +49,6 @@ STATUS_CORES = {
     STATUS_SEM_RECLAMADO: "#0b5ed7",
 }
 
-ORACLE_DESTBOAD_CSV = (
-    Path(__file__).resolve().parents[1] / "Oracle" / "saida_oracle_destboad.csv"
-)
-ORACLE_DIR = ORACLE_DESTBOAD_CSV.parent
 LISTA_DRS_CANDIDATOS = (
     ORACLE_DIR / "LISTA_DRs.csv",
     ORACLE_DIR / "LISTA DRs.csv",
@@ -56,8 +62,6 @@ COLUNAS_ORACLE_MINIMAS = [
     "DEF_ENCONTRADO",
 ]
 
-ANO_DATA_MINIMO = 1900
-ANO_DATA_MAXIMO = 2100
 FUSO_HORARIO_APLICACAO = ZoneInfo("America/Sao_Paulo")
 
 FALHAS_MES_INICIO_KEY = "falhas_mes_inicio"
@@ -98,10 +102,6 @@ class DefeitoComparacao:
     label: str
     texto_normalizado: str
     codigo_numero: str
-
-
-def _format_int(value: int) -> str:
-    return f"{value:,}".replace(",", ".")
 
 
 def _format_percent(value: float) -> str:
@@ -262,6 +262,8 @@ def _deduplicar_defeitos(
     return unicos
 
 
+# Os mesmos pares se repetem em milhares de OS, e comparar os textos e caro.
+@lru_cache(maxsize=100_000)
 def _defeitos_correspondem(
     reclamado: DefeitoComparacao,
     encontrado: DefeitoComparacao,
@@ -322,42 +324,8 @@ def _classificar_comparacao(
     return STATUS_PARCIAL
 
 
-def _limpar_texto_data(valores: pd.Series) -> pd.Series:
-    texto = valores.fillna("").astype(str).str.strip()
-    texto = texto.mask(texto.str.lower().isin(["", "nan", "nat", "none", "null"]), "")
-
-    anos = pd.to_numeric(
-        texto.str.extract(r"(?<!\d)(\d{4})(?!\d)", expand=False),
-        errors="coerce",
-    )
-    anos_invalidos = anos.notna() & ~anos.between(ANO_DATA_MINIMO, ANO_DATA_MAXIMO)
-
-    return texto.mask(anos_invalidos, "")
-
-
-def _converter_texto_para_data(valores: pd.Series) -> pd.Series:
-    texto = _limpar_texto_data(valores)
-    datas = pd.to_datetime(texto, format="%d/%m/%Y", errors="coerce")
-
-    pendentes = datas.isna() & texto.ne("")
-    if pendentes.any():
-        datas.loc[pendentes] = pd.to_datetime(
-            texto.loc[pendentes],
-            dayfirst=True,
-            errors="coerce",
-        )
-
-    anos_invalidos = (
-        datas.notna()
-        & ~datas.dt.year.between(ANO_DATA_MINIMO, ANO_DATA_MAXIMO)
-    )
-    datas = datas.mask(anos_invalidos)
-
-    return pd.to_datetime(datas, errors="coerce")
-
-
 def _converter_datas_destboad(df: pd.DataFrame) -> pd.Series:
-    return _converter_texto_para_data(_serie_texto(df, "ABERTURA_OS"))
+    return converter_datas_servicos(_serie_texto(df, "ABERTURA_OS"))
 
 
 def _normalizar_os(valor: object) -> str:
@@ -383,16 +351,6 @@ def _validar_colunas_oracle(df: pd.DataFrame) -> None:
             f"{', '.join(faltantes)}. "
             f"Colunas recebidas: {', '.join(df.columns)}"
         )
-
-
-def _ler_csv_destboad(caminho_csv: Path) -> pd.DataFrame:
-    return pd.read_csv(
-        caminho_csv,
-        sep=None,
-        engine="python",
-        encoding="utf-8-sig",
-        dtype=str,
-    )
 
 
 def _resolver_lista_drs_csv() -> Path | None:
@@ -456,6 +414,7 @@ def _carregar_descricoes_drs(caminho_csv: Path | None) -> dict[str, str]:
     for codigo, descricao in zip(
         _serie_texto(df_drs, coluna_codigo),
         _serie_texto(df_drs, coluna_descricao),
+        strict=True,
     ):
         numero_codigo = _extrair_numero_codigo(codigo)
         descricao = _texto(descricao)
@@ -465,21 +424,25 @@ def _carregar_descricoes_drs(caminho_csv: Path | None) -> dict[str, str]:
     return descricoes
 
 
-@st.cache_data(show_spinner="Carregando Análise de Falhas...")
+@st.cache_resource(max_entries=1, show_spinner="Carregando Análise de Falhas...")
 def carregar_analise_falhas_por_os(
     caminho_csv: str,
-    mtime: float,
+    versao_csv: int,
     caminho_lista_drs: str | None = None,
-    mtime_lista_drs: float = 0.0,
+    versao_lista_drs: int = 0,
 ) -> pd.DataFrame:
-    del mtime, mtime_lista_drs
+    """Uma linha por OS. O resultado é compartilhado: quem chama não pode alterá-lo.
 
-    caminho = Path(caminho_csv)
-    df_oracle = _normalizar_colunas(_ler_csv_destboad(caminho))
+    As versões fazem parte da chave do cache e mudam quando os arquivos são trocados.
+    """
+    _ = versao_lista_drs
     descricoes_drs = _carregar_descricoes_drs(
         Path(caminho_lista_drs) if caminho_lista_drs else None
     )
-    return montar_analise_falhas_por_os(df_oracle, descricoes_drs=descricoes_drs)
+    return montar_analise_falhas_por_os(
+        carregar_destboad_bruto(caminho_csv, versao_csv),
+        descricoes_drs=descricoes_drs,
+    )
 
 
 def montar_analise_falhas_por_os(
@@ -551,6 +514,13 @@ def montar_analise_falhas_por_os(
     codigos_encontrados = _serie_texto(df, "DEF_ENCONTRADO")
     descricoes_encontradas = _serie_texto(df, "AAG_DESCRI")
 
+    # As combinações de código e texto são poucas perto do total de linhas.
+    @lru_cache(maxsize=None)
+    def reclamado_unico(codigo: str, motivo: str) -> DefeitoComparacao | None:
+        return _defeito_reclamado(codigo, motivo, descricoes_drs)
+
+    encontrado_unico = lru_cache(maxsize=None)(_defeito_encontrado)
+
     agrupados: dict[str, dict[str, object]] = {}
     for (
         os_chave,
@@ -574,6 +544,7 @@ def montar_analise_falhas_por_os(
         motivos,
         codigos_encontrados,
         descricoes_encontradas,
+        strict=True,
     ):
         if not os_chave:
             continue
@@ -604,11 +575,9 @@ def montar_analise_falhas_por_os(
         if pd.notna(data_os) and (pd.isna(data_atual) or data_os > data_atual):
             grupo["data"] = data_os
 
-        grupo["reclamados"].append(
-            _defeito_reclamado(codigo_reclamado, motivo, descricoes_drs)
-        )
+        grupo["reclamados"].append(reclamado_unico(codigo_reclamado, motivo))
         grupo["encontrados"].append(
-            _defeito_encontrado(codigo_encontrado, descricao_encontrada)
+            encontrado_unico(codigo_encontrado, descricao_encontrada)
         )
 
     if not agrupados:
@@ -656,26 +625,8 @@ def montar_analise_falhas_por_os(
     return resultado.sort_values("data", ascending=False, na_position="last")
 
 
-def _obter_mtime_csv(caminho_csv: Path) -> float:
-    return caminho_csv.stat().st_mtime if caminho_csv.exists() else 0.0
-
-
-def _formatar_mes(data_mes: pd.Timestamp) -> str:
-    meses_pt = {
-        1: "JANEIRO",
-        2: "FEVEREIRO",
-        3: "MARCO",
-        4: "ABRIL",
-        5: "MAIO",
-        6: "JUNHO",
-        7: "JULHO",
-        8: "AGOSTO",
-        9: "SETEMBRO",
-        10: "OUTUBRO",
-        11: "NOVEMBRO",
-        12: "DEZEMBRO",
-    }
-    return f"{meses_pt[data_mes.month]}/{data_mes:%y}"
+def _versao_arquivo(caminho: Path | None) -> int:
+    return caminho.stat().st_mtime_ns if caminho is not None else 0
 
 
 def _criar_opcoes_mensais_com_dados(datas: pd.Series) -> list[pd.Timestamp]:
@@ -706,34 +657,6 @@ def _obter_periodo_padrao(meses: list[pd.Timestamp]) -> tuple[pd.Timestamp, pd.T
         mes_padrao = meses[-1]
 
     return mes_padrao, mes_padrao
-
-
-def _indice_mes(meses: list[pd.Timestamp], mes_procurado: pd.Timestamp) -> int:
-    for indice, mes in enumerate(meses):
-        if mes == mes_procurado:
-            return indice
-    return 0
-
-
-def _normalizar_mes_sessao(
-    chave: str,
-    meses: list[pd.Timestamp],
-    mes_padrao: pd.Timestamp,
-) -> pd.Timestamp:
-    if chave not in st.session_state:
-        return mes_padrao
-
-    valor = st.session_state.get(chave, mes_padrao)
-    try:
-        mes = pd.Timestamp(valor).to_period("M").to_timestamp()
-    except (TypeError, ValueError):
-        mes = mes_padrao
-
-    if mes not in meses:
-        mes = mes_padrao
-        st.session_state[chave] = mes
-
-    return mes
 
 
 def _normalizar_multiselect_sessao(chave: str, opcoes: list[object]) -> None:
@@ -1449,18 +1372,6 @@ def _html_escape(valor: object) -> str:
     return html.escape(_texto(valor))
 
 
-def _obter_lista_defeitos(row: pd.Series, coluna_lista: str, coluna_texto: str) -> list[str]:
-    valores = row.get(coluna_lista, [])
-    if isinstance(valores, list):
-        return [_texto(valor) for valor in valores if _texto(valor)]
-
-    texto = _texto(row.get(coluna_texto, ""))
-    if not texto:
-        return []
-
-    return [parte.strip() for parte in texto.split(" | ") if parte.strip()]
-
-
 def _render_chips(defeitos: list[str], classe: str) -> str:
     if not defeitos:
         return f'<span class="falhas-chip {classe}">Sem registro</span>'
@@ -1472,53 +1383,35 @@ def _render_chips(defeitos: list[str], classe: str) -> str:
 
 
 def _preparar_download_detalhamento_os(df_os: pd.DataFrame) -> pd.DataFrame:
-    colunas = [
-        "OS",
-        "Equipamento",
-        "Defeitos reclamados",
-        "Status",
-        "Defeitos encontrados",
-        "Data",
-        "Contrato/operadora",
-        "Qtd. reclamados",
-        "Qtd. encontrados",
-    ]
-    linhas: list[dict[str, object]] = []
+    return pd.DataFrame(
+        {
+            "OS": df_os["os"],
+            "Equipamento": df_os["equipamento"],
+            "Defeitos reclamados": df_os["defeitos_reclamados_agrupados"].replace(
+                "", "Sem registro"
+            ),
+            "Status": df_os["status_comparacao"],
+            "Defeitos encontrados": df_os["defeitos_encontrados_agrupados"].replace(
+                "", "Sem registro"
+            ),
+            "Data": df_os["data"].dt.strftime("%Y-%m-%d").fillna(""),
+            "Contrato/operadora": df_os["contrato_operadora"],
+            "Qtd. reclamados": df_os["qtd_reclamados"],
+            "Qtd. encontrados": df_os["qtd_encontrados"],
+        }
+    )
 
-    for _, row in df_os.iterrows():
-        reclamados = _obter_lista_defeitos(
-            row,
-            "defeitos_reclamados_lista",
-            "defeitos_reclamados_agrupados",
-        )
-        encontrados = _obter_lista_defeitos(
-            row,
-            "defeitos_encontrados_lista",
-            "defeitos_encontrados_agrupados",
-        )
-        data = pd.to_datetime(row.get("data"), errors="coerce")
-        qtd_reclamados = row.get("qtd_reclamados", 0)
-        qtd_encontrados = row.get("qtd_encontrados", 0)
 
-        linhas.append(
-            {
-                "OS": _texto(row.get("os")),
-                "Equipamento": _texto(row.get("equipamento")),
-                "Defeitos reclamados": " | ".join(reclamados) or "Sem registro",
-                "Status": _texto(row.get("status_comparacao")),
-                "Defeitos encontrados": " | ".join(encontrados) or "Sem registro",
-                "Data": data.strftime("%Y-%m-%d") if pd.notna(data) else "",
-                "Contrato/operadora": _texto(row.get("contrato_operadora")),
-                "Qtd. reclamados": (
-                    int(qtd_reclamados) if pd.notna(qtd_reclamados) else 0
-                ),
-                "Qtd. encontrados": (
-                    int(qtd_encontrados) if pd.notna(qtd_encontrados) else 0
-                ),
-            }
-        )
+def _gerar_csv_detalhamento_os(df_os: pd.DataFrame) -> bytes:
+    return (
+        _preparar_download_detalhamento_os(df_os)
+        .to_csv(sep=";", index=False)
+        .encode("utf-8-sig")
+    )
 
-    return pd.DataFrame(linhas, columns=colunas)
+
+def _mudar_pagina_detalhe(passo: int) -> None:
+    st.session_state[FALHAS_DETALHE_PAGINA_KEY] += passo
 
 
 def _limpar_filtros_analise_falhas() -> None:
@@ -1567,31 +1460,31 @@ def render_filtros_analise_falhas(df_os: pd.DataFrame) -> dict[str, object]:
         )
 
         with col_inicio:
-            inicio_sessao = _normalizar_mes_sessao(
+            inicio_sessao = normalizar_mes_sessao(
                 FALHAS_MES_INICIO_KEY,
                 meses_disponiveis,
                 periodo_padrao[0],
             )
             mes_inicio = st.selectbox(
-                "Mes inicial",
+                "Mês inicial",
                 options=meses_disponiveis,
-                index=_indice_mes(meses_disponiveis, inicio_sessao),
-                format_func=_formatar_mes,
+                index=indice_mes(meses_disponiveis, inicio_sessao),
+                format_func=lambda mes: formatar_mes(mes, "longo"),
                 key=FALHAS_MES_INICIO_KEY,
             )
         with col_fim:
             meses_finais = [mes for mes in meses_disponiveis if mes >= mes_inicio]
             fim_padrao = max(periodo_padrao[1], mes_inicio)
-            fim_sessao = _normalizar_mes_sessao(
+            fim_sessao = normalizar_mes_sessao(
                 FALHAS_MES_FIM_KEY,
                 meses_finais,
                 fim_padrao,
             )
             mes_fim = st.selectbox(
-                "Mes final",
+                "Mês final",
                 options=meses_finais,
-                index=_indice_mes(meses_finais, fim_sessao),
-                format_func=_formatar_mes,
+                index=indice_mes(meses_finais, fim_sessao),
+                format_func=lambda mes: formatar_mes(mes, "longo"),
                 key=FALHAS_MES_FIM_KEY,
             )
 
@@ -1764,35 +1657,35 @@ def render_kpis_analise_falhas(kpis: dict[str, int | float]) -> None:
     with c1:
         _render_card(
             "OS analisadas",
-            _format_int(int(kpis["total_os"])),
+            formatar_inteiro(int(kpis["total_os"])),
             "OS",
             "status-indefinido",
         )
     with c2:
         _render_card(
             "Compatíveis",
-            _format_int(int(kpis["compativeis"])),
+            formatar_inteiro(int(kpis["compativeis"])),
             "OK",
             "status-compativel",
         )
     with c3:
         _render_card(
             "Parciais",
-            _format_int(int(kpis["parciais"])),
+            formatar_inteiro(int(kpis["parciais"])),
             "PR",
             "status-parcial",
         )
     with c4:
         _render_card(
             "Divergentes",
-            _format_int(int(kpis["divergentes"])),
+            formatar_inteiro(int(kpis["divergentes"])),
             "DG",
             "status-divergente",
         )
     with c5:
         _render_card(
             "Sem encontrado",
-            _format_int(int(kpis["sem_encontrado"])),
+            formatar_inteiro(int(kpis["sem_encontrado"])),
             "SE",
             "status-sem-encontrado",
         )
@@ -1805,102 +1698,14 @@ def render_kpis_analise_falhas(kpis: dict[str, int | float]) -> None:
         )
 
 
-def _cor_texto_tema() -> str:
-    return "#1f2937" if tema_claro_ativo() else "#E0E0E0"
-
-
-def _cor_grade_tema() -> str:
-    return "rgba(31,41,55,0.16)" if tema_claro_ativo() else "rgba(224,224,224,0.18)"
-
-
-def _estilizar_figura(fig):
-    text_color = _cor_texto_tema()
-    fig.update_layout(
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        font={"color": text_color},
-        title={"font": {"color": text_color}},
-        margin={"l": 20, "r": 20, "t": 50, "b": 20},
-        legend={
-            "font": {"color": text_color},
-            "orientation": "h",
-            "yanchor": "top",
-            "y": -0.18,
-            "xanchor": "center",
-            "x": 0.5,
-        },
-    )
-    axis_font = {"color": text_color}
-    fig.update_xaxes(
-        showgrid=False,
-        tickfont=axis_font,
-        title_font=axis_font,
-    )
-    fig.update_yaxes(
-        gridcolor=_cor_grade_tema(),
-        tickfont=axis_font,
-        title_font=axis_font,
-    )
-    return fig
-
-
-def _mostrar_rotulos_barras(fig, template: str = "%{text}") -> None:
-    fig.update_traces(
-        texttemplate=template,
-        textposition="inside",
-        insidetextanchor="middle",
-        constraintext="none",
-        cliponaxis=False,
-        textfont={"color": _cor_texto_tema(), "size": 12},
-        insidetextfont={"color": _cor_texto_tema(), "size": 12},
-        selector={"type": "bar"},
-    )
-    fig.update_layout(uniformtext={"minsize": 10, "mode": "show"})
-
-
-def _formatar_mes_curto(data_mes: pd.Timestamp) -> str:
-    meses_pt = {
-        1: "Jan",
-        2: "Fev",
-        3: "Mar",
-        4: "Abr",
-        5: "Mai",
-        6: "Jun",
-        7: "Jul",
-        8: "Ago",
-        9: "Set",
-        10: "Out",
-        11: "Nov",
-        12: "Dez",
-    }
-    data_mes = pd.Timestamp(data_mes)
-    return f"{meses_pt[data_mes.month]}/{data_mes:%y}"
-
-
 def _contar_defeitos(df_os: pd.DataFrame, coluna_lista: str) -> pd.DataFrame:
-    contagem: dict[str, int] = {}
-    for _, row in df_os.iterrows():
-        defeitos = _obter_lista_defeitos(
-            row,
-            coluna_lista,
-            (
-                "defeitos_reclamados_agrupados"
-                if "reclamados" in coluna_lista
-                else "defeitos_encontrados_agrupados"
-            ),
-        )
-        for defeito in defeitos:
-            contagem[defeito] = contagem.get(defeito, 0) + 1
-
-    if not contagem:
-        return pd.DataFrame(columns=["defeito", "quantidade"])
-
     return (
-        pd.DataFrame(
-            [{"defeito": defeito, "quantidade": quantidade} for defeito, quantidade in contagem.items()]
-        )
-        .sort_values("quantidade", ascending=False)
+        df_os[coluna_lista]
+        .explode()
+        .value_counts()
         .head(8)
+        .rename_axis("defeito")
+        .reset_index(name="quantidade")
     )
 
 
@@ -1920,7 +1725,7 @@ def _render_lista_top_defeitos(df_defeitos: pd.DataFrame) -> None:
             '<div class="falhas-top-bar-track">'
             f'<div class="falhas-top-bar-fill" style="width: {largura_barra:.1f}%;"></div>'
             "</div>"
-            f'<div class="falhas-top-count">{_format_int(quantidade)}</div>'
+            f'<div class="falhas-top-count">{formatar_inteiro(quantidade)}</div>'
             "</div>"
         )
 
@@ -1969,7 +1774,7 @@ def render_graficos_analise_falhas(df_os: pd.DataFrame) -> None:
             showlegend=False,
             margin={"l": 8, "r": 8, "t": 8, "b": 8},
         )
-        st.plotly_chart(_estilizar_figura(fig_status), width="stretch")
+        st.plotly_chart(estilizar_figura(fig_status), width="stretch")
 
     with col_top, st.container(border=True):
         st.markdown(
@@ -2012,43 +1817,39 @@ def render_tabela_analise_falhas(df_os: pd.DataFrame) -> None:
         pagina_atual = int(st.session_state.get(FALHAS_DETALHE_PAGINA_KEY, 1))
         pagina_atual = min(max(1, pagina_atual), total_paginas)
         st.session_state[FALHAS_DETALHE_PAGINA_KEY] = pagina_atual
-        df_download = _preparar_download_detalhamento_os(df_ordenado)
-        csv_download = df_download.to_csv(sep=";", index=False).encode("utf-8-sig")
 
         col_info, col_download, col_pagina = st.columns([2.1, 0.9, 0.95])
         with col_download:
             st.download_button(
                 "Baixar CSV",
-                data=csv_download,
+                data=lambda: _gerar_csv_detalhamento_os(df_ordenado),
                 file_name="analise_falhas_detalhamento_os.csv",
                 mime="text/csv",
                 key="falhas_download_detalhamento_os_csv",
+                on_click="ignore",
             )
         with col_pagina:
             col_anterior, col_rotulo, col_proxima = st.columns([0.28, 0.44, 0.28])
             with col_anterior:
-                voltar = st.button(
+                st.button(
                     "‹",
                     help="Página anterior",
                     disabled=pagina_atual <= 1,
                     key="falhas_pagina_anterior",
+                    on_click=_mudar_pagina_detalhe,
+                    args=(-1,),
                     width="stretch",
                 )
             with col_proxima:
-                avancar = st.button(
+                st.button(
                     "›",
                     help="Próxima página",
                     disabled=pagina_atual >= total_paginas,
                     key="falhas_pagina_proxima",
+                    on_click=_mudar_pagina_detalhe,
+                    args=(1,),
                     width="stretch",
                 )
-
-            if voltar:
-                pagina_atual = max(1, pagina_atual - 1)
-            elif avancar:
-                pagina_atual = min(total_paginas, pagina_atual + 1)
-
-            st.session_state[FALHAS_DETALHE_PAGINA_KEY] = pagina_atual
             with col_rotulo:
                 st.markdown(
                     f'<div class="falhas-pagination-label">{pagina_atual} de {total_paginas}</div>',
@@ -2058,33 +1859,22 @@ def render_tabela_analise_falhas(df_os: pd.DataFrame) -> None:
             inicio_exibicao = (pagina_atual - 1) * FALHAS_OS_POR_PAGINA + 1
             fim_exibicao = min(pagina_atual * FALHAS_OS_POR_PAGINA, total_os)
             st.caption(
-                f"Exibindo {inicio_exibicao}-{fim_exibicao} de {total_os} OS filtradas"
+                f"Exibindo {inicio_exibicao}-{fim_exibicao} de "
+                f"{formatar_inteiro(total_os)} OS filtradas"
             )
 
-        inicio = (int(pagina_atual) - 1) * FALHAS_OS_POR_PAGINA
+        inicio = (pagina_atual - 1) * FALHAS_OS_POR_PAGINA
         fim = inicio + FALHAS_OS_POR_PAGINA
         df_view = df_ordenado.iloc[inicio:fim]
 
         linhas_html: list[str] = []
         for _, row in df_view.iterrows():
-            status = _texto(row.get("status_comparacao", ""))
+            status = row["status_comparacao"]
             status_classe = _status_classe(status)
-            reclamados = _obter_lista_defeitos(
-                row,
-                "defeitos_reclamados_lista",
-                "defeitos_reclamados_agrupados",
-            )
-            encontrados = _obter_lista_defeitos(
-                row,
-                "defeitos_encontrados_lista",
-                "defeitos_encontrados_agrupados",
-            )
-            data = pd.to_datetime(row.get("data"), errors="coerce")
-            data_texto = data.strftime("%Y-%m-%d") if pd.notna(data) else "Sem data"
-            qtd_reclamados = row.get("qtd_reclamados", 0)
-            qtd_encontrados = row.get("qtd_encontrados", 0)
-            qtd_reclamados = int(qtd_reclamados) if pd.notna(qtd_reclamados) else 0
-            qtd_encontrados = int(qtd_encontrados) if pd.notna(qtd_encontrados) else 0
+            reclamados = row["defeitos_reclamados_lista"]
+            encontrados = row["defeitos_encontrados_lista"]
+            data = row["data"]
+            data_texto = data.strftime("%d/%m/%Y") if pd.notna(data) else "Sem data"
 
             linhas_html.append(
                 '<details class="falhas-os-row-details '
@@ -2125,11 +1915,11 @@ def render_tabela_analise_falhas(df_os: pd.DataFrame) -> None:
                 "</div>"
                 '<div class="falhas-row-detail-item">'
                 '<span class="falhas-row-detail-label">Qtd. reclamados</span>'
-                f'<span>{_format_int(qtd_reclamados)}</span>'
+                f'<span>{formatar_inteiro(row["qtd_reclamados"])}</span>'
                 "</div>"
                 '<div class="falhas-row-detail-item">'
                 '<span class="falhas-row-detail-label">Qtd. encontrados</span>'
-                f'<span>{_format_int(qtd_encontrados)}</span>'
+                f'<span>{formatar_inteiro(row["qtd_encontrados"])}</span>'
                 "</div>"
                 "</div></details>"
             )
@@ -2148,75 +1938,10 @@ def render_tabela_analise_falhas(df_os: pd.DataFrame) -> None:
         )
 
 
-def _carregar_mock_analise_falhas() -> pd.DataFrame:
-    dados = [
-        {
-            "os": "20260125",
-            "equipamento": "Validador V300",
-            "defeitos_reclamados_lista": ["Não liga", "Sem comunicação"],
-            "defeitos_encontrados_lista": ["Fonte queimada"],
-            "status_comparacao": STATUS_PARCIAL,
-            "data": "2026-01-25",
-            "coordenacao": "COORDENAÇÃO DEMO",
-            "contrato": "Contrato Demo",
-            "operadora": "Operadora Demo",
-        },
-        {
-            "os": "20260140",
-            "equipamento": "Console C10",
-            "defeitos_reclamados_lista": ["Tela apagada"],
-            "defeitos_encontrados_lista": ["Display danificado"],
-            "status_comparacao": STATUS_COMPATIVEL,
-            "data": "2026-01-26",
-            "coordenacao": "COORDENAÇÃO DEMO",
-            "contrato": "Contrato Demo",
-            "operadora": "Operadora Demo",
-        },
-        {
-            "os": "20260152",
-            "equipamento": "GPS G8",
-            "defeitos_reclamados_lista": ["Sem sinal"],
-            "defeitos_encontrados_lista": ["Antena rompida", "Conector solto"],
-            "status_comparacao": STATUS_PARCIAL,
-            "data": "2026-01-29",
-            "coordenacao": "COORDENAÇÃO DEMO",
-            "contrato": "Contrato Demo",
-            "operadora": "Operadora Demo",
-        },
-        {
-            "os": "20260166",
-            "equipamento": "Validador V300",
-            "defeitos_reclamados_lista": ["Erro no cartão"],
-            "defeitos_encontrados_lista": ["Placa leitora queimada"],
-            "status_comparacao": STATUS_DIVERGENTE,
-            "data": "2026-02-03",
-            "coordenacao": "COORDENAÇÃO DEMO",
-            "contrato": "Contrato Demo",
-            "operadora": "Operadora Demo",
-        },
-    ]
-    df_mock = pd.DataFrame(dados)
-    df_mock["defeitos_reclamados_agrupados"] = df_mock[
-        "defeitos_reclamados_lista"
-    ].str.join(" | ")
-    df_mock["defeitos_encontrados_agrupados"] = df_mock[
-        "defeitos_encontrados_lista"
-    ].str.join(" | ")
-    df_mock["qtd_reclamados"] = df_mock["defeitos_reclamados_lista"].str.len()
-    df_mock["qtd_encontrados"] = df_mock["defeitos_encontrados_lista"].str.len()
-    df_mock["data"] = pd.to_datetime(df_mock["data"], errors="coerce")
-    df_mock["contrato_operadora"] = df_mock["contrato"] + " / " + df_mock["operadora"]
-    return df_mock.sort_values("data", ascending=False, na_position="last")
+def _atualizar_csv_oracle() -> int:
+    from Oracle.repositorio_oracle import atualizar_destboad_csv
 
-
-def _consultar_oracle_e_salvar_csv() -> int:
-    from Oracle.repositorio_oracle import consultar_destboad_dataframe
-
-    df_destboad = consultar_destboad_dataframe()
-    ORACLE_DESTBOAD_CSV.parent.mkdir(parents=True, exist_ok=True)
-    df_destboad.to_csv(ORACLE_DESTBOAD_CSV, index=False, encoding="utf-8-sig")
-    carregar_analise_falhas_por_os.clear()
-    return len(df_destboad)
+    return atualizar_destboad_csv(CSV_DESTBOAD_BRUTO).registros_consultados
 
 
 def render_analise_falhas() -> None:
@@ -2236,14 +1961,9 @@ def render_analise_falhas() -> None:
 
     col_origem, col_acao = st.columns([2.8, 1])
     with col_origem:
-        if ORACLE_DESTBOAD_CSV.exists():
+        if CSV_DESTBOAD_BRUTO.exists():
             st.markdown(
-                f'<div class="falhas-source-note">Origem atual: {_html_escape(ORACLE_DESTBOAD_CSV)}</div>',
-                unsafe_allow_html=True,
-            )
-        else:
-            st.markdown(
-                '<div class="falhas-source-note">Usando dados mockados para o template visual.</div>',
+                f'<div class="falhas-source-note">Origem atual: {_html_escape(CSV_DESTBOAD_BRUTO)}</div>',
                 unsafe_allow_html=True,
             )
         if lista_drs_csv is not None:
@@ -2265,9 +1985,9 @@ def render_analise_falhas() -> None:
                 type="secondary",
             ):
                 try:
-                    total = _consultar_oracle_e_salvar_csv()
-                    st.success(f"Oracle atualizado. Registros carregados: {total}")
-                    st.rerun()
+                    with st.spinner("Consultando o Oracle..."):
+                        total = _atualizar_csv_oracle()
+                    st.success(f"{formatar_inteiro(total)} registros atualizados.")
                 # Fronteira da UI para o pipeline completo de consulta Oracle.
                 except Exception as erro:  # noqa: BLE001
                     st.error("Erro ao consultar Oracle para Análise de Falhas.")
@@ -2275,21 +1995,32 @@ def render_analise_falhas() -> None:
         else:
             st.caption("Atualização Oracle disponível apenas para administradores.")
 
-    if not ORACLE_DESTBOAD_CSV.exists():
-        df_os = _carregar_mock_analise_falhas()
-    else:
-        try:
-            df_os = carregar_analise_falhas_por_os(
-                str(ORACLE_DESTBOAD_CSV),
-                _obter_mtime_csv(ORACLE_DESTBOAD_CSV),
-                str(lista_drs_csv) if lista_drs_csv is not None else None,
-                _obter_mtime_csv(lista_drs_csv) if lista_drs_csv is not None else 0.0,
-            )
-        # Fronteira da UI para leitura, transformacao e exibicao da analise.
-        except Exception as erro:  # noqa: BLE001
-            st.error("Erro ao carregar Análise de Falhas.")
-            st.exception(erro)
-            return
+    if not CSV_DESTBOAD_BRUTO.exists():
+        st.warning(
+            "Ainda não há dados do Oracle salvos. Um administrador precisa usar "
+            "o botão \"Atualizar Oracle\"."
+        )
+        return
+
+    try:
+        df_os = carregar_analise_falhas_por_os(
+            str(CSV_DESTBOAD_BRUTO),
+            _versao_arquivo(CSV_DESTBOAD_BRUTO),
+            str(lista_drs_csv) if lista_drs_csv is not None else None,
+            _versao_arquivo(lista_drs_csv),
+        )
+    except ArquivoDestboadError as erro:
+        st.error(str(erro))
+        st.info(
+            "Um administrador pode fazer essa consulta completa pelo botão "
+            "\"Atualizar Oracle\", no alto desta página."
+        )
+        return
+    # Fronteira da UI para leitura, transformacao e exibicao da analise.
+    except Exception as erro:  # noqa: BLE001
+        st.error("Erro ao carregar Análise de Falhas.")
+        st.exception(erro)
+        return
 
     if df_os.empty:
         st.warning("Sem OS válidas na base Oracle para Análise de Falhas.")

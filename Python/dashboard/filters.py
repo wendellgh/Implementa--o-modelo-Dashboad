@@ -7,8 +7,26 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
 
-from dashboard.auth import encerrar_sessao, obter_usuario_logado, usuario_eh_admin
-from dashboard.config import MENU_ITEMS, SERVICOS_MANUTENCAO_FILIAL_LABEL
+from dashboard.auth import (
+    encerrar_sessao,
+    obter_usuario_logado,
+    usuario_eh_admin,
+    usuarios_com_senha_inicial,
+)
+from dashboard.config import (
+    ANALISE_FALHAS_MENU_ITEM,
+    CONSULTA_FILIAL_MG_MENU_ITEM,
+    CONTANDO_FROTA_MENU_ITEM,
+    DASHBOARD_2_MENU_ITEM,
+    ENTRADA_DADOS_MENU_ITEM,
+    MANUTENCAO_FILIAL_MENU_ITEM,
+    ORACLE_DESTBOAD_MENU_ITEM,
+    ROTULOS_STATUS_OS,
+    SERVICOS_EXECUTADOS_MENU_ITEM,
+    SERVICOS_MANUTENCAO_FILIAL_LABEL,
+    STATUS_ENCERRADO,
+    STATUS_VAZIO,
+)
 from dashboard.database import get_db_target_info
 from dashboard.styles import TEMA_CLARO_ATIVO_KEY, tema_claro_ativo
 from dashboard.utils_otimizacoes import formatar_mes, normalizar_coluna_texto
@@ -16,11 +34,11 @@ from dashboard.utils_otimizacoes import formatar_mes, normalizar_coluna_texto
 ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets"
 FUSO_HORARIO_APLICACAO = ZoneInfo("America/Sao_Paulo")
 SIDEBAR_LOGO_PATH = ASSETS_DIR / "tacom.svg"
-ENTRADA_DADOS_MENU_ITEM = "Entrada de Dados"
-MANUTENCAO_FILIAL_MENU_ITEM = SERVICOS_MANUTENCAO_FILIAL_LABEL
-ORACLE_DESTBOAD_MENU_ITEM = "Dados da Manutenção - Oracle"
-CONSULTA_FILIAL_MG_MENU_ITEM = "Consulta Filial MG"
-ANALISE_FALHAS_MENU_ITEM = "Análise de Falhas"
+PAGINA_PADRAO = "Dashboard"
+PAGINAS_SO_ADMIN = frozenset(
+    {ORACLE_DESTBOAD_MENU_ITEM, CONSULTA_FILIAL_MG_MENU_ITEM}
+)
+PAGINAS_COM_STATUS = frozenset({DASHBOARD_2_MENU_ITEM, SERVICOS_EXECUTADOS_MENU_ITEM})
 PAGINA_ATUAL_KEY = "pagina_atual"
 FILTRO_MES_INICIO_KEY = "filtro_mes_inicio"
 FILTRO_MES_FIM_KEY = "filtro_mes_fim"
@@ -29,6 +47,7 @@ FILTRO_OPERADORA_KEY = "filtro_operadora"
 FILTRO_EQUIPAMENTO_KEY = "filtro_equipamento"
 FILTRO_COORDENACAO_KEY = "filtro_coordenacao"
 FILTRO_PRACA_KEY = "filtro_praca"
+FILTRO_STATUS_KEY = "filtro_status"
 ULTIMO_FILTRO_ALTERADO_KEY = "ultimo_filtro_alterado"
 
 FILTROS_ENCADEADOS = (
@@ -41,13 +60,12 @@ FILTROS_ENCADEADOS = (
 
 MENU_ICONS = {
     "Dashboard": ":material/dashboard:",
+    DASHBOARD_2_MENU_ITEM: ":material/dashboard_customize:",
     "Resumo": ":material/analytics:",
     "Análise por Operadora": ":material/bar_chart:",
     "Tabela": ":material/table:",
-    "Contando Frota - Teste": ":material/query_stats:",
-    "Contando Frota.": ":material/query_stats:",
-    "Serviços Executados - Teste": ":material/build:",
-    "ServiÃ§os Executados - Teste": ":material/build:",
+    CONTANDO_FROTA_MENU_ITEM: ":material/query_stats:",
+    SERVICOS_EXECUTADOS_MENU_ITEM: ":material/build:",
     ANALISE_FALHAS_MENU_ITEM: ":material/rule:",
     ORACLE_DESTBOAD_MENU_ITEM: ":material/database:",
     CONSULTA_FILIAL_MG_MENU_ITEM: ":material/table_view:",
@@ -69,25 +87,16 @@ NAVIGATION_GROUPS = (
         "Dashboard",
         (
             ("Resumo", "Dashboard"),
+            ("Dashboard 2 (teste)", DASHBOARD_2_MENU_ITEM),
             ("Análise por equipamento", "Resumo"),
             ("Análise por operadora", "Análise por Operadora"),
             ("Tabela", "Tabela"),
-            ("Contando Frota", "Contando Frota - Teste"),
-            ("Serviços executados", "Serviços Executados - Teste"),
+            ("Contando Frota", CONTANDO_FROTA_MENU_ITEM),
+            ("Serviços executados", SERVICOS_EXECUTADOS_MENU_ITEM),
             ("Análise de falhas", ANALISE_FALHAS_MENU_ITEM),
         ),
     ),
 )
-
-
-def _obter_paginas_navegacao() -> list[str]:
-    paginas = [
-        pagina
-        for _, itens in NAVIGATION_GROUPS
-        for _, pagina in itens
-    ]
-    paginas.extend([ENTRADA_DADOS_MENU_ITEM, MANUTENCAO_FILIAL_MENU_ITEM, *MENU_ITEMS])
-    return list(dict.fromkeys(paginas))
 
 
 def _selecionar_pagina(pagina: str) -> None:
@@ -95,35 +104,33 @@ def _selecionar_pagina(pagina: str) -> None:
 
 
 def _render_navegacao() -> str:
-    paginas = _obter_paginas_navegacao()
-    pagina_padrao = "Dashboard" if "Dashboard" in paginas else paginas[0]
-    st.session_state.setdefault(PAGINA_ATUAL_KEY, pagina_padrao)
-    pagina_atual = str(st.session_state[PAGINA_ATUAL_KEY])
-    if pagina_atual not in paginas:
-        pagina_atual = pagina_padrao
-    paginas_oracle = {ORACLE_DESTBOAD_MENU_ITEM, CONSULTA_FILIAL_MG_MENU_ITEM}
-    if pagina_atual in paginas_oracle and not usuario_eh_admin():
-        pagina_atual = "Dashboard" if "Dashboard" in paginas else paginas[0]
+    eh_admin = usuario_eh_admin()
+    paginas = {pagina for _, itens in NAVIGATION_GROUPS for _, pagina in itens}
+    if not eh_admin:
+        paginas -= PAGINAS_SO_ADMIN
 
+    pagina_atual = str(st.session_state.get(PAGINA_ATUAL_KEY, PAGINA_PADRAO))
+    if pagina_atual not in paginas:
+        pagina_atual = PAGINA_PADRAO
     st.session_state[PAGINA_ATUAL_KEY] = pagina_atual
 
     for indice_grupo, (grupo, itens) in enumerate(NAVIGATION_GROUPS):
         paginas_grupo = [pagina for _, pagina in itens]
         with st.expander(grupo, expanded=pagina_atual in paginas_grupo):
             for indice_item, (rotulo, pagina) in enumerate(itens):
-                oracle_bloqueado = pagina in paginas_oracle and not usuario_eh_admin()
+                bloqueada = pagina not in paginas
                 st.button(
                     rotulo,
                     key=f"botao_pagina_{indice_grupo}_{indice_item}",
                     type="primary" if pagina == pagina_atual else "secondary",
                     icon=MENU_ICONS.get(pagina),
                     width="stretch",
-                    disabled=oracle_bloqueado,
+                    disabled=bloqueada,
                     on_click=_selecionar_pagina,
                     args=(pagina,),
                 )
-                if oracle_bloqueado:
-                    st.caption("Disponivel apenas para administradores.")
+                if bloqueada:
+                    st.caption("Disponível apenas para administradores.")
 
     return str(st.session_state[PAGINA_ATUAL_KEY])
 
@@ -195,12 +202,8 @@ def _render_tema_visual() -> None:
     st.toggle("Tema claro", key=TEMA_CLARO_ATIVO_KEY)
 
 
-def _eh_pagina_servicos_executados(menu: str) -> bool:
-    return "Executados" in menu and menu.startswith("Servi")
-
-
 def _obter_base_para_filtros(menu: str, df_base: pd.DataFrame) -> pd.DataFrame:
-    if not _eh_pagina_servicos_executados(menu):
+    if menu != SERVICOS_EXECUTADOS_MENU_ITEM:
         return df_base
 
     try:
@@ -229,7 +232,7 @@ def _render_usuario_logado() -> None:
     if not usuario_logado:
         return
 
-    nome = html.escape(str(usuario_logado.get("nome") or usuario_logado.get("usuario") or "Usuario"))
+    nome = html.escape(str(usuario_logado.get("nome") or usuario_logado.get("usuario") or "Usuário"))
     perfil = html.escape(str(usuario_logado.get("perfil") or ""))
     prioridade = html.escape(str(usuario_logado.get("prioridade") or ""))
 
@@ -248,6 +251,13 @@ def _render_usuario_logado() -> None:
         width="stretch",
         on_click=encerrar_sessao,
     )
+
+    senhas_iniciais = usuarios_com_senha_inicial()
+    if senhas_iniciais and usuario_eh_admin():
+        st.caption(
+            f"⚠️ Ainda com a senha inicial: {', '.join(senhas_iniciais)}. "
+            "Gere uma nova com `scripts/gerar_senha.py`."
+        )
 
 
 def _formatar_mes(data_mes: pd.Timestamp) -> str:
@@ -276,14 +286,14 @@ def _obter_periodo_padrao(
     return mes_padrao, mes_padrao
 
 
-def _indice_mes(meses: list[pd.Timestamp], mes_procurado: pd.Timestamp) -> int:
+def indice_mes(meses: list[pd.Timestamp], mes_procurado: pd.Timestamp) -> int:
     for indice, mes in enumerate(meses):
         if mes == mes_procurado:
             return indice
     return 0
 
 
-def _normalizar_mes_sessao(
+def normalizar_mes_sessao(
     chave: str,
     meses: list[pd.Timestamp],
     mes_padrao: pd.Timestamp,
@@ -302,20 +312,6 @@ def _normalizar_mes_sessao(
         st.session_state[chave] = mes
 
     return mes
-
-
-def _normalizar_multiselect_sessao(chave: str, opcoes: list[object]) -> None:
-    if chave not in st.session_state:
-        return
-
-    valores = st.session_state.get(chave, [])
-    if not isinstance(valores, list):
-        valores = []
-
-    opcoes_set = set(opcoes)
-    valores_validos = [valor for valor in valores if valor in opcoes_set]
-    if valores_validos != valores:
-        st.session_state[chave] = valores_validos
 
 
 def _registrar_filtro_alterado(chave: str) -> None:
@@ -356,7 +352,9 @@ def _rotulos_praca(df: pd.DataFrame) -> dict[str, str]:
     df_clean["nome_praca"] = normalizar_coluna_texto(df_clean["nome_praca"])
 
     rotulos: dict[str, str] = {}
-    for praca, nome_praca in zip(df_clean["praca"], df_clean["nome_praca"]):
+    for praca, nome_praca in zip(
+        df_clean["praca"], df_clean["nome_praca"], strict=True
+    ):
         if not praca:
             continue
         rotulos[praca] = (
@@ -509,7 +507,7 @@ def _montar_opcoes_encadeadas(
     }
 
 
-def render_sidebar(df_base: pd.DataFrame) -> str:
+def render_sidebar() -> str:
     with st.sidebar:
         _render_sidebar_logo()
         _render_usuario_logado()
@@ -536,7 +534,7 @@ def render_filtros(df_base: pd.DataFrame, menu: str) -> dict[str, object]:
     meses_disponiveis = _criar_opcoes_mensais(data_min, data_max)
     periodo_padrao = _obter_periodo_padrao(
         meses_disponiveis,
-        usar_mes_atual=_eh_pagina_servicos_executados(menu),
+        usar_mes_atual=menu == SERVICOS_EXECUTADOS_MENU_ITEM,
     )
 
     with st.container(border=True):
@@ -544,24 +542,24 @@ def render_filtros(df_base: pd.DataFrame, menu: str) -> dict[str, object]:
             '<div class="filters-title">Filtros aplicados</div>',
             unsafe_allow_html=True,
         )
-        col_inicio, col_fim, _ = st.columns([0.95, 0.95, 3.6])
+        col_inicio, col_fim, col_status = st.columns([0.95, 0.95, 3.6])
         with col_inicio:
-            inicio_sessao = _normalizar_mes_sessao(
+            inicio_sessao = normalizar_mes_sessao(
                 FILTRO_MES_INICIO_KEY,
                 meses_disponiveis,
                 periodo_padrao[0],
             )
             mes_inicio = st.selectbox(
-                "Inicio",
+                "Início",
                 options=meses_disponiveis,
-                index=_indice_mes(meses_disponiveis, inicio_sessao),
+                index=indice_mes(meses_disponiveis, inicio_sessao),
                 format_func=_formatar_mes,
                 key=FILTRO_MES_INICIO_KEY,
             )
         with col_fim:
             meses_finais = [mes for mes in meses_disponiveis if mes >= mes_inicio]
             fim_padrao = max(periodo_padrao[1], mes_inicio)
-            fim_sessao = _normalizar_mes_sessao(
+            fim_sessao = normalizar_mes_sessao(
                 FILTRO_MES_FIM_KEY,
                 meses_finais,
                 fim_padrao,
@@ -569,10 +567,23 @@ def render_filtros(df_base: pd.DataFrame, menu: str) -> dict[str, object]:
             mes_fim = st.selectbox(
                 "Fim",
                 options=meses_finais,
-                index=_indice_mes(meses_finais, fim_sessao),
+                index=indice_mes(meses_finais, fim_sessao),
                 format_func=_formatar_mes,
                 key=FILTRO_MES_FIM_KEY,
             )
+
+        filtro_status = []
+        if menu in PAGINAS_COM_STATUS:
+            with col_status:
+                filtro_status = st.multiselect(
+                    "Status da OS",
+                    list(ROTULOS_STATUS_OS),
+                    default=[STATUS_ENCERRADO],
+                    format_func=ROTULOS_STATUS_OS.get,
+                    placeholder="Todos",
+                    key=FILTRO_STATUS_KEY,
+                    help="Inclua Orçamento para ver as OS que ainda são orçamento.",
+                )
 
         inicio_mes = pd.Timestamp(mes_inicio)
         fim_mes = pd.Timestamp(mes_fim) + pd.offsets.MonthEnd(0)
@@ -612,7 +623,7 @@ def render_filtros(df_base: pd.DataFrame, menu: str) -> dict[str, object]:
 
         with col_praca:
             filtro_praca = st.multiselect(
-                "Praca",
+                "Praça",
                 opcoes[FILTRO_PRACA_KEY],
                 format_func=lambda praca: rotulos_praca.get(str(praca), str(praca)),
                 placeholder="Todas",
@@ -657,6 +668,7 @@ def render_filtros(df_base: pd.DataFrame, menu: str) -> dict[str, object]:
         "filtro_equipamento": filtro_equipamento,
         "filtro_coordenacao": filtro_coordenacao,
         "filtro_praca": filtro_praca,
+        "filtro_status": filtro_status,
     }
 
 
@@ -695,5 +707,10 @@ def aplicar_filtros(df_base: pd.DataFrame, filtros: dict[str, object]) -> pd.Dat
     filtro_praca = filtros.get("filtro_praca", [])
     if filtro_praca and "praca" in df_filtrado.columns:
         df_filtrado = df_filtrado[df_filtrado["praca"].isin(filtro_praca)]
+
+    filtro_status = filtros.get("filtro_status", [])
+    if filtro_status and "status" in df_filtrado.columns:
+        status = df_filtrado["status"].replace("", STATUS_VAZIO)
+        df_filtrado = df_filtrado[status.isin(filtro_status)]
 
     return df_filtrado

@@ -2,49 +2,50 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections import Counter
-from collections.abc import Hashable
 from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from sqlalchemy import bindparam, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection
 
 PYTHON_DIR = Path(__file__).resolve().parents[1]
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 
+from dashboard.carga import (
+    REGRA_SERVICOS_EXECUTADOS,
+    ResultadoCarga,
+    inserir_linhas,
+    ler_csv_importacao,
+    separar_ausentes,
+)
 from dashboard.pracas import enriquecer_dataframe_pracas
 from dashboard.servicos_executados_schema import (
+    ANO_DATA_MAXIMO,
+    ANO_DATA_MINIMO,
     COLUNAS_SERVICOS_EXECUTADOS,
+    GARANTIR_TABELA_SERVICOS_SQL,
     competencia_mensal_date,
+    converter_datas_servicos,
     normalizar_servicos_executados,
 )
+from dashboard.utils_otimizacoes import normalizar_coluna_texto
+from Oracle.arquivo_destboad import (
+    CSV_DESTBOAD_BRUTO,
+    ORACLE_DIR,
+    gravar_csv_atomico,
+    ler_csv_destboad,
+)
 
-ORACLE_DIR = Path(__file__).resolve().parent
-CSV_DESTBOAD_BRUTO = ORACLE_DIR / "saida_oracle_destboad.csv"
 CSV_SERVICOS_EXECUTADOS = ORACLE_DIR / "servicos_executados.csv"
 TABELA_DESTINO = "servicos_executados"
-CHUNKSIZE = 5000
-ANO_DATA_MINIMO = 1900
-ANO_DATA_MAXIMO = 2100
+FUSO_HORARIO_APLICACAO = ZoneInfo("America/Sao_Paulo")
 
 COLUNAS_DESTINO = COLUNAS_SERVICOS_EXECUTADOS
 
-GARANTIR_COLUNAS_AUXILIARES_SQL = f"""
-ALTER TABLE public.{TABELA_DESTINO}
-    ADD COLUMN IF NOT EXISTS "DATA_COMPETENCIA" date;
-
-ALTER TABLE public.{TABELA_DESTINO}
-    ADD COLUMN IF NOT EXISTS "PRACA" text;
-
-ALTER TABLE public.{TABELA_DESTINO}
-    ADD COLUMN IF NOT EXISTS "NOME_PRACA" text;
-
-ALTER TABLE public.{TABELA_DESTINO}
-    ADD COLUMN IF NOT EXISTS "COORDENACAO" text;
-
+PREENCHER_COMPETENCIA_SQL = f"""
 UPDATE public.{TABELA_DESTINO}
 SET "DATA_COMPETENCIA" = date_trunc(
     'month',
@@ -56,21 +57,21 @@ SET "DATA_COMPETENCIA" = date_trunc(
         ELSE NULL
     END
 )::date
-WHERE "DATA" IS NOT NULL
-  AND trim("DATA") <> ''
-  AND (
-      "DATA_COMPETENCIA" IS NULL
-      OR "DATA_COMPETENCIA" <> date_trunc(
-          'month',
-          CASE
-              WHEN trim("DATA") ~ '^[0-9]{{2}}/[0-9]{{2}}/[0-9]{{4}}$'
-                  THEN to_date(trim("DATA"), 'DD/MM/YYYY')
-              WHEN trim("DATA") ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'
-                  THEN trim("DATA")::date
-              ELSE NULL
-          END
-      )::date
-  );
+WHERE "DATA_COMPETENCIA" IS NULL
+  AND trim("DATA") <> '';
+"""
+
+# O Oracle usa codigos so com numeros (000059); os CSVs externos, letras e numeros
+# (COT1). E o que permite trocar os meses de uma origem sem apagar a outra.
+CODIGO_ORACLE_REGEX = "^[0-9]+$"
+EH_CODIGO_ORACLE_SQL = f"""(COALESCE(trim("ID_CONTRATO"), '') ~ '{CODIGO_ORACLE_REGEX}')"""
+
+QUANTIDADE_SQL = """
+CASE
+    WHEN trim("QTD_SERVICO") ~ '^[0-9]+([.,][0-9]+)?$'
+        THEN replace(trim("QTD_SERVICO"), ',', '.')::numeric
+    ELSE 0
+END
 """
 
 COLUNAS_ORACLE_MINIMAS = [
@@ -79,12 +80,6 @@ COLUNAS_ORACLE_MINIMAS = [
     "PRODUTO",
     "SERVICO_EXEC",
     "ABA_QUANT",
-]
-
-COLUNAS_CHAVE_DEDUPLICACAO = [
-    coluna
-    for coluna in COLUNAS_DESTINO
-    if coluna not in {"PRACA", "NOME_PRACA", "COORDENACAO"}
 ]
 
 
@@ -120,42 +115,6 @@ def _primeira_coluna_preenchida(
     return resultado
 
 
-def _limpar_texto_data(valores: pd.Series) -> pd.Series:
-    texto = valores.fillna("").astype(str).str.strip()
-    texto = texto.mask(texto.str.lower().isin(["", "nan", "nat", "none", "null"]), "")
-
-    anos = pd.to_numeric(
-        texto.str.extract(r"(?<!\d)(\d{4})(?!\d)", expand=False),
-        errors="coerce",
-    )
-    anos_invalidos = anos.notna() & ~anos.between(ANO_DATA_MINIMO, ANO_DATA_MAXIMO)
-
-    return texto.mask(anos_invalidos, "")
-
-
-def _converter_texto_para_data(
-    valores: pd.Series,
-    formato: str | None = None,
-) -> pd.Series:
-    texto = _limpar_texto_data(valores)
-
-    if formato:
-        datas = pd.to_datetime(texto, format=formato, errors="coerce")
-    else:
-        datas = pd.to_datetime(
-            texto,
-            format="mixed",
-            dayfirst=True,
-            errors="coerce",
-        )
-
-    anos_invalidos = (
-        datas.notna()
-        & ~datas.dt.year.between(ANO_DATA_MINIMO, ANO_DATA_MAXIMO)
-    )
-    return datas.mask(anos_invalidos)
-
-
 def _datas_mes_ano(df: pd.DataFrame) -> pd.Series:
     if "MES" not in df.columns or "ANO" not in df.columns:
         return pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
@@ -175,53 +134,32 @@ def _datas_mes_ano(df: pd.DataFrame) -> pd.Series:
         + ano.loc[valores_validos].astype("Int64").astype(str)
     )
 
-    return _converter_texto_para_data(data_texto, formato="%d/%m/%Y")
+    return converter_datas_servicos(data_texto)
 
 
-def _converter_datas(df: pd.DataFrame, agrupar_por_mes: bool) -> pd.Series:
+def _hoje() -> date:
+    return datetime.now(FUSO_HORARIO_APLICACAO).date()
+
+
+def _datas_servico(df: pd.DataFrame, hoje: date) -> pd.Series:
+    """Data de fechamento da OS; na falta dela, a de abertura ou MES/ANO.
+
+    Um fechamento no futuro é erro de digitação na origem. Usá-lo jogaria o
+    serviço em um mês que ainda não existe, fora de todos os totais.
+    """
     datas = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
 
-    for coluna in ["FECHAMENTO_OS", "ABERTURA_OS"]:
-        if coluna not in df.columns:
-            continue
+    if "FECHAMENTO_OS" in df.columns:
+        fechamento = converter_datas_servicos(df["FECHAMENTO_OS"])
+        datas = datas.fillna(fechamento.where(fechamento.le(pd.Timestamp(hoje))))
+    if "ABERTURA_OS" in df.columns:
+        datas = datas.fillna(converter_datas_servicos(df["ABERTURA_OS"]))
 
-        datas_coluna = _converter_texto_para_data(_texto(df, coluna))
-        datas = datas.fillna(datas_coluna)
-
-    datas = datas.fillna(_datas_mes_ano(df))
-
-    if agrupar_por_mes:
-        datas = datas.dt.to_period("M").dt.to_timestamp()
-
-    datas_formatadas = datas.dt.strftime("%d/%m/%Y")
-    return datas_formatadas.where(datas.notna(), None)
+    return datas.fillna(_datas_mes_ano(df))
 
 
-def ler_csv_destboad(caminho_csv: str | Path) -> pd.DataFrame:
-    return pd.read_csv(
-        caminho_csv,
-        sep=None,
-        engine="python",
-        encoding="utf-8-sig",
-        dtype=str,
-    )
-
-
-def _detectar_encoding_csv(caminho_csv: str | Path) -> str:
-    for encoding in ["utf-8-sig", "cp1252"]:
-        try:
-            pd.read_csv(
-                caminho_csv,
-                sep=";",
-                encoding=encoding,
-                nrows=5,
-                dtype=str,
-            )
-            return encoding
-        except UnicodeDecodeError:
-            continue
-
-    return "utf-8-sig"
+def _formatar_datas(datas: pd.Series) -> pd.Series:
+    return datas.dt.strftime("%d/%m/%Y").where(datas.notna(), None)
 
 
 def validar_colunas_destboad(df_destboad: pd.DataFrame) -> None:
@@ -243,6 +181,7 @@ def validar_colunas_destboad(df_destboad: pd.DataFrame) -> None:
 def transformar_destboad_em_servicos_executados(
     df_destboad: pd.DataFrame,
     agrupar_por_mes: bool = True,
+    hoje: date | None = None,
 ) -> pd.DataFrame:
     df_oracle = _normalizar_colunas(df_destboad)
 
@@ -256,15 +195,15 @@ def transformar_destboad_em_servicos_executados(
         errors="coerce",
     ).fillna(0)
 
+    datas = _datas_servico(df_oracle, hoje or _hoje())
     contrato_id = _texto(df_oracle, "COD_CLIETE")
     contrato = _texto(df_oracle, "NOME")
 
     df_servicos = pd.DataFrame(
         {
-            "DATA": _converter_datas(df_oracle, agrupar_por_mes=False),
-            "DATA_COMPETENCIA": _converter_datas(
-                df_oracle,
-                agrupar_por_mes=True,
+            "DATA": _formatar_datas(datas),
+            "DATA_COMPETENCIA": _formatar_datas(
+                datas.dt.to_period("M").dt.to_timestamp()
             ),
             "ID_CONTRATO": contrato_id,
             "CONTRATO": contrato,
@@ -314,11 +253,11 @@ def salvar_servicos_executados_csv(
     df_servicos: pd.DataFrame,
     caminho_csv: str | Path = CSV_SERVICOS_EXECUTADOS,
 ) -> Path:
-    caminho = Path(caminho_csv)
-    caminho.parent.mkdir(parents=True, exist_ok=True)
-    df_servicos = normalizar_servicos_executados(df_servicos)
-    df_servicos.to_csv(caminho, sep=";", index=False, encoding="utf-8-sig")
-    return caminho
+    return gravar_csv_atomico(
+        normalizar_servicos_executados(df_servicos),
+        caminho_csv,
+        sep=";",
+    )
 
 
 def transformar_destboad_csv(
@@ -339,226 +278,155 @@ def quote_ident(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
 
 
-def normalizar_valor_chave(valor: object) -> Hashable | None:
-    if pd.isna(valor):
-        return None
-    if hasattr(valor, "isoformat"):
-        return valor.isoformat()
-    return valor  # type: ignore[return-value]
-
-
-def _valor_para_date(valor: object) -> date | None:
-    if valor is None or pd.isna(valor):
-        return None
-    if isinstance(valor, datetime):
-        return valor.date()
-    if isinstance(valor, date):
-        return valor
-    convertido = pd.to_datetime(valor, errors="coerce")
-    if pd.isna(convertido):
-        return None
-    return convertido.date()
-
-
-def obter_ultima_data_servicos_executados() -> date | None:
+def obter_ultima_competencia_servicos() -> date | None:
+    """Último mês com serviços no banco, sem contar datas no futuro."""
     from dashboard.database import get_engine
 
-    engine = get_engine()
-    tabela_sql = f"public.{quote_ident(TABELA_DESTINO)}"
-
-    with engine.connect() as conn:
-        tabela_existe = conn.execute(
-            text("SELECT to_regclass(:nome_tabela);"),
+    with get_engine().connect() as conn:
+        if conn.execute(
+            text("SELECT to_regclass(:nome_tabela)"),
             {"nome_tabela": f"public.{TABELA_DESTINO}"},
-        ).scalar()
-        if tabela_existe is None:
+        ).scalar() is None:
             return None
 
-        colunas = set(
-            conn.execute(
-                text(
-                    """
-                    SELECT column_name
-                    FROM information_schema.columns
-                    WHERE table_schema = 'public'
-                      AND table_name = :tabela
-                    """
-                ),
-                {"tabela": TABELA_DESTINO},
-            ).scalars()
+        return conn.execute(
+            text(
+                f"""
+                SELECT MAX("DATA_COMPETENCIA")
+                FROM public.{TABELA_DESTINO}
+                WHERE "DATA_COMPETENCIA" <= :hoje
+                """
+            ),
+            {"hoje": _hoje()},
+        ).scalar()
+
+
+def _ler_servicos_para_carga(caminho: Path) -> tuple[pd.DataFrame, int]:
+    """Lê e padroniza o CSV; devolve também quantas linhas vazias descartou."""
+    bruto, linhas_vazias = ler_csv_importacao(caminho)
+    dados = normalizar_servicos_executados(bruto)
+    if dados.empty:
+        raise ValueError(f"O arquivo {caminho.name} não tem nenhuma linha para carregar.")
+
+    for coluna in COLUNAS_DESTINO:
+        dados[coluna] = normalizar_coluna_texto(dados[coluna])
+    dados["DATA_COMPETENCIA"] = competencia_mensal_date(dados["DATA_COMPETENCIA"])
+
+    sem_data = int(dados["DATA_COMPETENCIA"].isna().sum())
+    if sem_data:
+        raise ValueError(
+            f"{sem_data} linhas de {caminho.name} estão sem uma data válida. "
+            "Corrija o arquivo antes de carregar."
         )
-
-        if "DATA" in colunas:
-            ultima_data = conn.execute(
-                text(
-                    f"""
-                    SELECT MAX(
-                        CASE
-                            WHEN "DATA" IS NULL THEN NULL
-                            WHEN trim("DATA"::text) ~ '^[0-9]{{2}}/[0-9]{{2}}/[0-9]{{4}}$'
-                                THEN to_date(trim("DATA"::text), 'DD/MM/YYYY')
-                            WHEN trim("DATA"::text) ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'
-                                THEN trim("DATA"::text)::date
-                            ELSE NULL
-                        END
-                    )
-                    FROM {tabela_sql}
-                    """
-                )
-            ).scalar()
-            ultima_data_convertida = _valor_para_date(ultima_data)
-            if ultima_data_convertida is not None:
-                return ultima_data_convertida
-
-        if "DATA_COMPETENCIA" in colunas:
-            ultima_data = conn.execute(
-                text(f'SELECT MAX("DATA_COMPETENCIA") FROM {tabela_sql}')
-            ).scalar()
-            return _valor_para_date(ultima_data)
-
-    return None
+    return dados, linhas_vazias
 
 
-def chave_linha(row: pd.Series, colunas: list[str]) -> tuple[Hashable | None, ...]:
-    return tuple(normalizar_valor_chave(row[coluna]) for coluna in colunas)
-
-
-def ler_contagem_linhas_existentes(engine: Engine) -> Counter[tuple[Hashable | None, ...]]:
-    colunas_sql = ", ".join(quote_ident(coluna) for coluna in COLUNAS_CHAVE_DEDUPLICACAO)
-    query = f"SELECT {colunas_sql} FROM public.{quote_ident(TABELA_DESTINO)}"
-    existentes = pd.read_sql_query(query, engine)
-    return Counter(
-        chave_linha(row, COLUNAS_CHAVE_DEDUPLICACAO)
-        for _, row in existentes.iterrows()
+def _somar_quantidade(conn: Connection, condicao: str, parametros: dict) -> int:
+    consulta = text(
+        f"SELECT COALESCE(SUM({QUANTIDADE_SQL}), 0) "
+        f"FROM public.{TABELA_DESTINO} WHERE {condicao}"
     )
+    if "competencias" in parametros:
+        consulta = consulta.bindparams(bindparam("competencias", expanding=True))
+    return int(conn.execute(consulta, parametros).scalar_one())
 
 
-def manter_apenas_linhas_ausentes(
-    chunk: pd.DataFrame,
-    contagem_existente: Counter[tuple[Hashable | None, ...]],
-) -> pd.DataFrame:
-    indices_para_inserir: list[int] = []
+def _competencias_por_origem(dados: pd.DataFrame) -> dict[bool, list[date]]:
+    codigo_oracle = dados["ID_CONTRATO"].str.fullmatch(r"[0-9]+")
+    return {
+        bool(origem): sorted(grupo.unique())
+        for origem, grupo in dados["DATA_COMPETENCIA"].groupby(codigo_oracle)
+    }
 
-    for index, row in chunk.iterrows():
-        chave = chave_linha(row, COLUNAS_CHAVE_DEDUPLICACAO)
-        if contagem_existente.get(chave, 0) > 0:
-            contagem_existente[chave] -= 1
-            continue
 
-        indices_para_inserir.append(index)
+def _apagar_competencias(
+    conn: Connection,
+    competencias_por_origem: dict[bool, list[date]],
+) -> int:
+    removidas = 0
+    for codigo_oracle, competencias in competencias_por_origem.items():
+        # Meses futuros do Oracle vieram de fechamentos digitados errado; a carga
+        # atual ja coloca esses servicos no mes de abertura.
+        condicao_futuro = 'OR "DATA_COMPETENCIA" > :hoje' if codigo_oracle else ""
+        comando = text(
+            f"""
+            DELETE FROM public.{TABELA_DESTINO}
+            WHERE {EH_CODIGO_ORACLE_SQL} = :codigo_oracle
+              AND ("DATA_COMPETENCIA" IN :competencias {condicao_futuro})
+            """
+        ).bindparams(bindparam("competencias", expanding=True))
+        parametros = {"codigo_oracle": codigo_oracle, "competencias": competencias}
+        if codigo_oracle:
+            parametros["hoje"] = _hoje()
+        removidas += conn.execute(comando, parametros).rowcount
 
-    return chunk.loc[indices_para_inserir].copy()
+    return removidas
 
 
 def carregar_servicos_executados_csv(
     caminho_csv: str | Path = CSV_SERVICOS_EXECUTADOS,
     substituir_tabela: bool = False,
     substituir_periodos_csv: bool = False,
-    chunksize: int = CHUNKSIZE,
-) -> int:
-    caminho = Path(caminho_csv)
-    if not caminho.exists():
-        raise FileNotFoundError(f"Arquivo nao encontrado: {caminho}")
+) -> ResultadoCarga:
+    """Carrega o CSV em uma única transação: ou tudo é gravado, ou nada muda.
 
-    encoding = _detectar_encoding_csv(caminho)
-    teste = pd.read_csv(caminho, sep=";", encoding=encoding, nrows=5, dtype=str)
-    teste.columns = teste.columns.str.strip()
-    normalizar_servicos_executados(teste)
+    - ``substituir_periodos_csv``: troca os meses do arquivo, apenas da mesma origem.
+    - ``substituir_tabela``: apaga a tabela inteira, de todas as origens.
+    - nenhum dos dois: grava só as combinações que ainda não existem no banco.
+    """
+    dados, linhas_vazias = _ler_servicos_para_carga(Path(caminho_csv))
 
-    from dashboard.database import get_db_target_label, get_engine
+    from dashboard.database import garantir_ddl, get_engine
 
-    engine = get_engine()
-    with engine.connect() as conn:
-        print(f"Destino: {get_db_target_label()}")
-        print("Conexao OK")
-        print(conn.execute(text("SELECT current_database();")).fetchone())
-
-    with engine.begin() as conn:
-        conn.execute(text(GARANTIR_COLUNAS_AUXILIARES_SQL))
-
+    garantir_ddl(TABELA_DESTINO, GARANTIR_TABELA_SERVICOS_SQL)
+    competencias = sorted(dados["DATA_COMPETENCIA"].unique())
     if substituir_tabela:
-        with engine.begin() as conn:
-            conn.execute(text(f"TRUNCATE TABLE public.{TABELA_DESTINO};"))
-            print(f"Tabela public.{TABELA_DESTINO} limpa com sucesso.")
-        contagem_existente = Counter()
-    elif substituir_periodos_csv:
-        datas_csv = pd.read_csv(
-            caminho,
-            sep=";",
-            encoding=encoding,
-            dtype=str,
-        )
-        datas_csv = normalizar_servicos_executados(datas_csv)
-        datas_para_substituir = sorted(
-            data
-            for data in competencia_mensal_date(datas_csv["DATA_COMPETENCIA"])
-            .dropna()
-            .tolist()
-        )
-
-        if datas_para_substituir:
-            delete_sql = text(
-                f"""
-                DELETE FROM public.{TABELA_DESTINO}
-                WHERE "DATA_COMPETENCIA" IN :datas
-                """
-            ).bindparams(bindparam("datas", expanding=True))
-            with engine.begin() as conn:
-                conn.execute(delete_sql, {"datas": datas_para_substituir})
-            print(
-                "Periodos substituidos na tabela: "
-                f"{len(datas_para_substituir)} data(s)."
-            )
-        contagem_existente = Counter()
+        escopo, parametros = "TRUE", {}
     else:
-        print(
-            "Modo acrescentar somente ausentes: o CSV sera comparado com o banco "
-            "e apenas linhas que ainda nao existem serao inseridas."
+        escopo, parametros = '"DATA_COMPETENCIA" IN :competencias', {
+            "competencias": competencias
+        }
+
+    linhas_removidas = ja_existentes = divergentes = 0
+    with get_engine().begin() as conn:
+        # Impede duas cargas ao mesmo tempo; as leituras do dashboard continuam.
+        conn.execute(
+            text(f"LOCK TABLE public.{TABELA_DESTINO} IN SHARE ROW EXCLUSIVE MODE")
         )
-        contagem_existente = ler_contagem_linhas_existentes(engine)
+        conn.execute(text(PREENCHER_COMPETENCIA_SQL))
+        total_antes = _somar_quantidade(conn, escopo, parametros)
 
-    total_linhas = 0
-    total_linhas_ja_existentes = 0
-    for chunk in pd.read_csv(
-        caminho,
-        sep=";",
-        encoding=encoding,
-        chunksize=chunksize,
-        dtype=str,
-    ):
-        chunk.columns = chunk.columns.str.strip()
-        chunk = normalizar_servicos_executados(chunk)
+        if substituir_tabela:
+            linhas_removidas = conn.execute(
+                text(f"DELETE FROM public.{TABELA_DESTINO}")
+            ).rowcount
+        elif substituir_periodos_csv:
+            linhas_removidas = _apagar_competencias(
+                conn,
+                _competencias_por_origem(dados),
+            )
+        else:
+            existentes = pd.read_sql_query(
+                text(f"SELECT * FROM public.{TABELA_DESTINO}"),
+                conn,
+            )
+            ausentes = separar_ausentes(dados, existentes, REGRA_SERVICOS_EXECUTADOS)
+            dados = ausentes.dados
+            ja_existentes = ausentes.ja_existentes
+            divergentes = ausentes.combinacoes_divergentes
 
-        for coluna in COLUNAS_DESTINO:
-            chunk[coluna] = chunk[coluna].fillna("").astype(str).str.strip()
-        chunk["DATA_COMPETENCIA"] = competencia_mensal_date(chunk["DATA_COMPETENCIA"])
+        inserir_linhas(conn, TABELA_DESTINO, dados)
+        total_depois = _somar_quantidade(conn, escopo, parametros)
 
-        if not substituir_tabela and not substituir_periodos_csv:
-            linhas_antes_filtro = len(chunk)
-            chunk = manter_apenas_linhas_ausentes(chunk, contagem_existente)
-            total_linhas_ja_existentes += linhas_antes_filtro - len(chunk)
-
-            if chunk.empty:
-                print(
-                    f"{linhas_antes_filtro} linhas ja existentes ignoradas; "
-                    "nada novo neste bloco"
-                )
-                continue
-
-        chunk.to_sql(
-            TABELA_DESTINO,
-            engine,
-            schema="public",
-            if_exists="append",
-            index=False,
-            method="multi",
-            chunksize=chunksize,
-        )
-        total_linhas += len(chunk)
-        print(f"{len(chunk)} linhas enviadas para o banco")
-
-    print(f"Total de linhas ja existentes ignoradas: {total_linhas_ja_existentes}")
-    return total_linhas
+    return ResultadoCarga(
+        linhas_inseridas=len(dados),
+        linhas_removidas=linhas_removidas,
+        linhas_ja_existentes=ja_existentes,
+        combinacoes_divergentes=divergentes,
+        linhas_vazias=linhas_vazias,
+        total_antes=total_antes,
+        total_depois=total_depois,
+    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -594,11 +462,19 @@ def parse_args() -> argparse.Namespace:
         "--load-db",
         action="store_true",
         help=(
-            "Carrega o CSV final na tabela servicos_executados, inserindo por "
-            "padrao apenas linhas ausentes."
+            "Carrega o CSV final na tabela servicos_executados. Por padrao, "
+            "substitui no banco os meses do arquivo (--replace-periods)."
         ),
     )
     modo_carga = parser.add_mutually_exclusive_group()
+    modo_carga.add_argument(
+        "--replace-periods",
+        action="store_true",
+        help=(
+            "Substitui somente os meses presentes no CSV, preservando os dados de "
+            "outras origens. Este ja e o padrao."
+        ),
+    )
     modo_carga.add_argument(
         "--adicionar-dados",
         "--adicionar_dados",
@@ -606,25 +482,18 @@ def parse_args() -> argparse.Namespace:
         dest="append",
         action="store_true",
         help=(
-            "Acrescenta dados sem apagar o restante da tabela. Compara o CSV "
-            "com o banco e insere somente registros ausentes. Este ja e o "
-            "padrao quando --load-db e usado sem modo de substituicao."
+            "Insere somente as combinacoes que ainda nao existem no banco. "
+            "Quantidades que mudaram na origem nao sao atualizadas."
         ),
     )
     modo_carga.add_argument(
         "--replace-table",
         action="store_true",
-        help="Trunca public.servicos_executados antes da carga.",
-    )
-    modo_carga.add_argument(
-        "--replace-periods",
-        action="store_true",
         help=(
-            "Substitui somente os meses presentes no CSV: apaga esses periodos "
-            "no banco e insere novamente."
+            "Apaga public.servicos_executados inteira antes da carga, inclusive "
+            "os dados de CSVs externos."
         ),
     )
-    parser.add_argument("--chunksize", type=int, default=CHUNKSIZE)
     return parser.parse_args()
 
 
@@ -635,9 +504,10 @@ def main() -> int:
         csv_bruto = Path(args.from_csv)
         print(f"Usando CSV bruto existente: {csv_bruto}")
     else:
-        from Oracle.repositorio_oracle import gerar_destboad_csv
+        from Oracle.repositorio_oracle import atualizar_destboad_csv
 
-        csv_bruto = gerar_destboad_csv(args.raw_csv)
+        atualizacao = atualizar_destboad_csv(args.raw_csv)
+        csv_bruto = atualizacao.caminho
         print(f"CSV bruto Oracle salvo em: {csv_bruto}")
 
     csv_servicos, total_servicos = transformar_destboad_csv(
@@ -649,13 +519,17 @@ def main() -> int:
     print(f"Linhas prontas para carga: {total_servicos}")
 
     if args.load_db:
-        total_carregado = carregar_servicos_executados_csv(
+        from dashboard.database import get_db_target_label
+
+        print(f"Destino: {get_db_target_label()}")
+        resultado = carregar_servicos_executados_csv(
             csv_servicos,
             substituir_tabela=args.replace_table,
-            substituir_periodos_csv=args.replace_periods,
-            chunksize=args.chunksize,
+            substituir_periodos_csv=not args.replace_table and not args.append,
         )
-        print(f"Total de linhas carregadas: {total_carregado}")
+        print(resultado.resumo())
+        if resultado.alerta():
+            print(f"Atencao: {resultado.alerta()}")
     else:
         print("Carga no banco nao executada. Use --load-db para carregar a tabela.")
 

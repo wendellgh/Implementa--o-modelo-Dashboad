@@ -38,6 +38,9 @@ MANIFEST
 *~
 .DS_Store
 
+# Gravacao interrompida de CSV
+*.csv.*.tmp
+
 # Pytest
 .pytest_cache/
 .coverage

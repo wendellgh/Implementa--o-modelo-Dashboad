@@ -1,17 +1,13 @@
 import os
 
 import oracledb
-from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.engine import URL
 
-try:
-    import streamlit as st
-    from streamlit.errors import StreamlitSecretNotFoundError
-except ImportError:
-    st = None
+from dashboard.ambiente import carregar_ambiente
+from dashboard.database import first_non_empty, get_secret_value
 
-load_dotenv()
+carregar_ambiente()
 
 _ORACLE_CLIENT_INICIADO = False
 _ORACLE_ENGINE = None
@@ -19,41 +15,10 @@ _ORACLE_ENGINE = None
 WINDOWS_ORACLE_CLIENT_LIB_DIR = r"C:\oracle\instantclient_19_32"
 
 
-def _get_secret_value(path: str) -> str | None:
-    if st is None:
-        return None
-
-    parts = path.split(".")
-
-    try:
-        current = st.secrets
-
-        for part in parts:
-            current = current[part]
-
-        return str(current)
-
-    except (KeyError, TypeError, StreamlitSecretNotFoundError):
-        return None
-
-
-def _first_non_empty(*values: str | None) -> str | None:
-    for value in values:
-        if value is None:
-            continue
-
-        text = str(value).strip()
-
-        if text:
-            return text
-
-    return None
-
-
 def _get_oracle_client_lib_dir() -> str | None:
-    client_lib_dir = _first_non_empty(
-        _get_secret_value("oracle.client_lib_dir")
-        or _get_secret_value("ORACLE_CLIENT_LIB_DIR"),
+    client_lib_dir = first_non_empty(
+        get_secret_value("oracle.client_lib_dir")
+        or get_secret_value("ORACLE_CLIENT_LIB_DIR"),
         os.getenv("ORACLE_CLIENT_LIB_DIR"),
     )
 
@@ -67,29 +32,29 @@ def _get_oracle_client_lib_dir() -> str | None:
     return client_lib_dir
 
 
-def _get_oracle_config() -> dict[str, str | None]:
+def get_oracle_config() -> dict[str, str | None]:
     return {
-        "user": _first_non_empty(
-            _get_secret_value("oracle.user") or _get_secret_value("ORACLE_USER"),
+        "user": first_non_empty(
+            get_secret_value("oracle.user") or get_secret_value("ORACLE_USER"),
             os.getenv("ORACLE_USER"),
         ),
-        "password": _first_non_empty(
-            _get_secret_value("oracle.password")
-            or _get_secret_value("ORACLE_PASSWORD"),
+        "password": first_non_empty(
+            get_secret_value("oracle.password")
+            or get_secret_value("ORACLE_PASSWORD"),
             os.getenv("ORACLE_PASSWORD"),
         ),
-        "host": _first_non_empty(
-            _get_secret_value("oracle.host") or _get_secret_value("ORACLE_HOST"),
+        "host": first_non_empty(
+            get_secret_value("oracle.host") or get_secret_value("ORACLE_HOST"),
             os.getenv("ORACLE_HOST"),
         ),
-        "port": _first_non_empty(
-            _get_secret_value("oracle.port") or _get_secret_value("ORACLE_PORT"),
+        "port": first_non_empty(
+            get_secret_value("oracle.port") or get_secret_value("ORACLE_PORT"),
             os.getenv("ORACLE_PORT"),
             "1521",
         ),
-        "service_name": _first_non_empty(
-            _get_secret_value("oracle.service_name")
-            or _get_secret_value("ORACLE_SERVICE_NAME"),
+        "service_name": first_non_empty(
+            get_secret_value("oracle.service_name")
+            or get_secret_value("ORACLE_SERVICE_NAME"),
             os.getenv("ORACLE_SERVICE_NAME"),
         ),
         "client_lib_dir": _get_oracle_client_lib_dir(),
@@ -102,14 +67,14 @@ def iniciar_oracle_client() -> None:
     if _ORACLE_CLIENT_INICIADO or not oracledb.is_thin_mode():
         return
 
-    client_lib_dir = _get_oracle_config()["client_lib_dir"]
+    client_lib_dir = get_oracle_config()["client_lib_dir"]
 
     if not client_lib_dir:
         return
 
     if not os.path.exists(client_lib_dir):
         raise FileNotFoundError(
-            f"A pasta do Oracle Instant Client nao foi encontrada: {client_lib_dir}"
+            f"A pasta do Oracle Instant Client não foi encontrada: {client_lib_dir}"
         )
 
     client_library = "oci.dll" if os.name == "nt" else "libclntsh.so"
@@ -121,7 +86,7 @@ def iniciar_oracle_client() -> None:
 
     if not os.path.exists(client_library_path):
         raise FileNotFoundError(
-            f"Biblioteca do Oracle Instant Client nao encontrada: {client_library_path}"
+            f"Biblioteca do Oracle Instant Client não encontrada: {client_library_path}"
         )
 
     oracledb.init_oracle_client(lib_dir=client_lib_dir)
@@ -140,14 +105,14 @@ def _validar_config_oracle(cfg: dict) -> None:
     for campo in campos_obrigatorios:
         if not cfg.get(campo):
             raise ValueError(
-                f"ORACLE_{campo.upper()} nao foi configurado em Secrets ou variavel de ambiente"
+                f"ORACLE_{campo.upper()} não foi configurado em Secrets ou variável de ambiente"
             )
 
 
 def get_oracle_connection():
     iniciar_oracle_client()
 
-    cfg = _get_oracle_config()
+    cfg = get_oracle_config()
 
     _validar_config_oracle(cfg)
 
@@ -172,7 +137,7 @@ def get_oracle_engine():
 
     iniciar_oracle_client()
 
-    cfg = _get_oracle_config()
+    cfg = get_oracle_config()
 
     _validar_config_oracle(cfg)
 

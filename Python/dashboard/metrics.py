@@ -3,6 +3,8 @@ import html
 import pandas as pd
 import streamlit as st
 
+from dashboard.utils_otimizacoes import formatar_inteiro
+
 MESES_MEDIA_MENSAL_ANUAL = 12
 
 
@@ -53,10 +55,6 @@ def calcular_kpis(
     }
 
 
-def _format_int(value: int) -> str:
-    return f"{value:,}".replace(",", ".")
-
-
 def _render_card(
     titulo: str,
     valor: str,
@@ -83,13 +81,13 @@ def render_kpis(kpis: dict[str, float | int | str]) -> None:
     with c1:
         _render_card(
             "Total de equipamentos alocados no período",
-            _format_int(int(kpis["total_frota"])),
+            formatar_inteiro(int(kpis["total_frota"])),
             "🚌",
         )
     with c2:
         _render_card(
             "Equipamentos com Entrada em Manutenção",
-            _format_int(int(kpis["total_qtd"])),
+            formatar_inteiro(int(kpis["total_qtd"])),
             "⚙️",
         )
     with c3:
@@ -101,45 +99,73 @@ def render_kpis(kpis: dict[str, float | int | str]) -> None:
     with c4:
         _render_card(
             "Média de Manutenção Anual",
-            _format_int(int(kpis["entrada_media_mensal"])),
+            formatar_inteiro(int(kpis["entrada_media_mensal"])),
             "📈",
-        
         )
     with c5:
         _render_card(
             "MTBF (Horas)",
-            _format_int(int(kpis["mtbf_horas"]))
+            formatar_inteiro(int(kpis["mtbf_horas"]))
             if isinstance(kpis["mtbf_horas"], (int, float))
             else str(kpis["mtbf_horas"]),
             "⏱️",
         )
 
 
-def render_total_servicos_executados(total_servicos: int) -> None:
-    coluna_total, _, _, _ = st.columns([1.3, 1, 1, 1])
+TOOLTIP_ORCAMENTOS = (
+    "OS com STATUS = ORCAMENTO e ABA_ITEM = 1 no período de abertura. Não dependem do "
+    "filtro de status e só entram nos outros números se ele incluir Orçamento."
+)
 
-    with coluna_total:
-        _render_card("Total de Serviços Executados", _format_int(total_servicos))
+
+def render_kpis_ocorrencias(
+    kpis: dict[str, float | int | str],
+    total_orcamentos: int,
+) -> None:
+    """Indicadores que não dependem da frota."""
+    c1, c2, c3 = st.columns(3)
+
+    with c1:
+        _render_card(
+            "Equipamentos com Entrada em Manutenção",
+            formatar_inteiro(int(kpis["total_qtd"])),
+            "⚙️",
+        )
+    with c2:
+        _render_card(
+            "Média de Manutenção Anual",
+            formatar_inteiro(int(kpis["entrada_media_mensal"])),
+            "📈",
+        )
+    with c3:
+        _render_card(
+            "Orçamentos",
+            formatar_inteiro(total_orcamentos),
+            "📝",
+            TOOLTIP_ORCAMENTOS,
+        )
 
 
 def render_indicadores_servicos_executados(
     total_servicos: int,
     total_os_periodo: int | None,
+    total_orcamentos: int | None = None,
     total_orcamentos_sem_item_base: int | None = None,
     total_pendencias_itemizacao: int | None = None,
 ) -> None:
     (
         coluna_servicos,
         coluna_os_periodo,
+        coluna_total_orcamentos,
         coluna_orcamentos,
         coluna_pendencias,
-    ) = st.columns([1.3, 1.3, 1.15, 1.15])
+    ) = st.columns(5)
 
     with coluna_servicos:
-        _render_card("Total de Serviços Executados", _format_int(total_servicos))
+        _render_card("Total de Serviços Executados", formatar_inteiro(total_servicos))
 
     with coluna_os_periodo:
-        valor = "N/D" if total_os_periodo is None else _format_int(total_os_periodo)
+        valor = "N/D" if total_os_periodo is None else formatar_inteiro(total_os_periodo)
         _render_card(
             "Ocorrências de OS no período",
             valor,
@@ -150,11 +176,19 @@ def render_indicadores_servicos_executados(
             ),
         )
 
+    with coluna_total_orcamentos:
+        _render_card(
+            "Orçamentos",
+            "N/D" if total_orcamentos is None else formatar_inteiro(total_orcamentos),
+            "📝",
+            TOOLTIP_ORCAMENTOS,
+        )
+
     with coluna_orcamentos:
         valor = (
             "N/D"
             if total_orcamentos_sem_item_base is None
-            else _format_int(total_orcamentos_sem_item_base)
+            else formatar_inteiro(total_orcamentos_sem_item_base)
         )
         _render_card(
             "Orçamentos sem item-base",
@@ -170,7 +204,7 @@ def render_indicadores_servicos_executados(
         valor = (
             "N/D"
             if total_pendencias_itemizacao is None
-            else _format_int(total_pendencias_itemizacao)
+            else formatar_inteiro(total_pendencias_itemizacao)
         )
         _render_card(
             "Pendências de itemização",

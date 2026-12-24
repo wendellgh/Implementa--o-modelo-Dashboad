@@ -4,7 +4,8 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy import text
 
-from dashboard.database import get_engine
+from dashboard.data import carregar_base
+from dashboard.database import garantir_ddl, get_engine
 
 COLUNAS_OPERADORA = ["id_operadora", "operadora"]
 COLUNAS_EQUIPAMENTO = ["cod_equipamento", "equipamento"]
@@ -15,7 +16,7 @@ COLUNAS_ULTIMAS_ENTRADAS = [
     "Operadora",
     "Equipamento",
     "Frota",
-    "Qtd manutencao",
+    "Qtd manutenção",
     "%",
 ]
 CAMPO_DATA_REF = "entrada_data_ref"
@@ -33,6 +34,10 @@ CAMPO_NOVO_COD_EQUIPAMENTO = "entrada_novo_cod_equipamento"
 CAMPO_NOVO_EQUIPAMENTO = "entrada_novo_equipamento"
 FLAG_RESET_CAMPOS = "entrada_reset_campos"
 FLAG_LANCAMENTO_SALVO = "entrada_lancamento_salvo"
+MENSAGEM_LANCAMENTO_DUPLICADO = (
+    "Já existe lançamento para este mês, contrato, operadora e equipamento. "
+    "Não foi salvo para evitar duplicidade."
+)
 TEXT_INPUT_KEYS = [
     CAMPO_NOVO_ID_CONTRATO,
     CAMPO_NOVO_CONTRATO,
@@ -157,7 +162,7 @@ def _montar_tabela_ultimas_entradas(
             "Frota": pd.to_numeric(df_aux["frota"], errors="coerce")
             .fillna(0)
             .astype(int),
-            "Qtd manutencao": pd.to_numeric(df_aux["qtd"], errors="coerce")
+            "Qtd manutenção": pd.to_numeric(df_aux["qtd"], errors="coerce")
             .fillna(0)
             .astype(int),
             "%": percentual.map(lambda valor: f"{valor:.2f}%"),
@@ -219,13 +224,13 @@ def _render_ultimas_entradas(
 
     if _existe_lancamento_mes(df_base, data_ref, contrato, operadora, equipamento):
         st.warning(
-            "Ja existe lancamento para este mes, contrato, operadora e equipamento. "
-            "Confira as ultimas entradas antes de salvar novamente."
+            "Já existe lançamento para este mês, contrato, operadora e equipamento. "
+            "Confira as últimas entradas antes de salvar novamente."
         )
 
-    with st.expander("Ultimas entradas", expanded=True):
+    with st.expander("Últimas entradas", expanded=True):
         if tabela.empty:
-            st.info("Sem entradas anteriores para a selecao atual.")
+            st.info("Sem entradas anteriores para a seleção atual.")
             return
 
         st.dataframe(tabela, width="stretch", hide_index=True)
@@ -316,7 +321,7 @@ def _render_campos_novo_equipamento() -> tuple[str, str]:
     col_codigo, col_nome = st.columns([1, 2])
     with col_codigo:
         cod_equipamento = st.text_input(
-            "Codigo do equipamento",
+            "Código do equipamento",
             key=CAMPO_NOVO_COD_EQUIPAMENTO,
             placeholder="Opcional",
         )
@@ -346,7 +351,7 @@ def _validar_lancamento(
         erros.append("Informe o nome do equipamento.")
     if frota == 0 and qtd > 0:
         erros.append(
-            "Informe uma frota maior que zero para lancar quantidade em manutencao."
+            "Informe uma frota maior que zero para lançar quantidade em manutenção."
         )
 
     return erros
@@ -377,52 +382,74 @@ def _atualizar_frota_por_selecao(contexto: str, ultima_frota: int | None) -> Non
     st.session_state[CAMPO_FROTA] = int(ultima_frota or 0)
 
 
-def salvar_lancamento_manutencao(dados: dict[str, object]) -> None:
-    insert_sql = text("""
-        insert into base_historica_manutencao (
-            data_ref,
-            data_competencia,
-            id_contrato,
-            contrato,
-            id_operadora,
-            operadora,
-            cod_equipamento,
-            equipamento,
-            frota,
-            qtd,
-            percentual
-        )
-        values (
-            :data_ref,
-            :data_competencia,
-            :id_contrato,
-            :contrato,
-            :id_operadora,
-            :operadora,
-            :cod_equipamento,
-            :equipamento,
-            :frota,
-            :qtd,
-            :percentual
-        )
-        """)
+GARANTIR_COMPETENCIA_SQL = """
+ALTER TABLE public.base_historica_manutencao
+    ADD COLUMN IF NOT EXISTS data_competencia date
+"""
 
+INSERIR_LANCAMENTO_SQL = """
+INSERT INTO public.base_historica_manutencao (
+    data_ref,
+    data_competencia,
+    id_contrato,
+    contrato,
+    id_operadora,
+    operadora,
+    cod_equipamento,
+    equipamento,
+    frota,
+    qtd,
+    percentual
+)
+SELECT
+    :data_ref,
+    :data_competencia,
+    :id_contrato,
+    :contrato,
+    :id_operadora,
+    :operadora,
+    :cod_equipamento,
+    :equipamento,
+    :frota,
+    :qtd,
+    :percentual
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM public.base_historica_manutencao
+    WHERE data_competencia = :data_competencia
+      AND lower(trim(contrato)) = lower(trim(:contrato))
+      AND lower(trim(operadora)) = lower(trim(:operadora))
+      AND lower(trim(equipamento)) = lower(trim(:equipamento))
+)
+"""
+
+
+def salvar_lancamento_manutencao(dados: dict[str, object]) -> bool:
+    """Grava o lançamento; devolve False se o mês já tem um igual no banco.
+
+    A tela consulta uma cópia em cache. Quem garante a unicidade quando duas
+    pessoas lançam ao mesmo tempo é esta transação.
+    """
+    garantir_ddl("base_historica_competencia", GARANTIR_COMPETENCIA_SQL)
     with get_engine().begin() as conn:
-        conn.execute(text("""
-                alter table public.base_historica_manutencao
-                    add column if not exists data_competencia date
-                """))
-        conn.execute(insert_sql, dados)
+        conn.execute(
+            text(
+                "LOCK TABLE public.base_historica_manutencao "
+                "IN SHARE ROW EXCLUSIVE MODE"
+            )
+        )
+        gravou = conn.execute(text(INSERIR_LANCAMENTO_SQL), dados).rowcount == 1
 
-    st.cache_data.clear()
+    carregar_base.clear()
+    return gravou
 
 
 def render_entrada_dados(df_base: pd.DataFrame) -> None:
-    st.subheader("Entrada de Dados de Manutencao")
+    st.subheader("Entrada de Dados de Manutenção")
     _preparar_campos()
 
     if st.session_state.pop(FLAG_LANCAMENTO_SALVO, False):
-        st.success("Lançamento de manutencao salvo com sucesso.")
+        st.success("Lançamento de manutenção salvo com sucesso.")
 
     contratos = _opcoes_unicas(df_base, "contrato")
     contrato_selecionado = _render_selectbox_existente(
@@ -439,7 +466,7 @@ def render_entrada_dados(df_base: pd.DataFrame) -> None:
     if novo_contrato:
         id_contrato, contrato = _render_campos_novo_contrato()
         df_contrato = pd.DataFrame(columns=df_base.columns)
-        st.info("O novo contrato sera criado quando o lancamento for salvo.")
+        st.info("O novo contrato será criado quando o lançamento for salvo.")
     else:
         contrato = str(contrato_selecionado)
         df_contrato = _filtrar_por_contrato(df_base, contrato)
@@ -469,7 +496,7 @@ def render_entrada_dados(df_base: pd.DataFrame) -> None:
         id_operadora, operadora = _render_campos_nova_operadora()
         df_operadora = pd.DataFrame(columns=df_base.columns)
         st.info(
-            "A nova operadora sera vinculada ao contrato quando o lancamento for salvo."
+            "A nova operadora será vinculada ao contrato quando o lançamento for salvo."
         )
     else:
         operadora = str(operadora_selecionada)
@@ -487,7 +514,7 @@ def render_entrada_dados(df_base: pd.DataFrame) -> None:
 
     col_data, col_equipamento = st.columns([1, 2])
     with col_data:
-        data_ref = st.date_input("Data de referencia", key=CAMPO_DATA_REF)
+        data_ref = st.date_input("Data de referência", key=CAMPO_DATA_REF)
     with col_equipamento:
         equipamento_selecionado = _render_selectbox_existente(
             "Equipamento",
@@ -522,9 +549,9 @@ def render_entrada_dados(df_base: pd.DataFrame) -> None:
     with col_frota:
         frota = st.number_input("Frota", min_value=0, step=1, key=CAMPO_FROTA)
         if ultima_frota is not None:
-            st.caption(f"Ultima frota cadastrada: {ultima_frota}")
+            st.caption(f"Última frota cadastrada: {ultima_frota}")
     with col_qtd:
-        qtd = st.number_input("Qtd em manutencao", min_value=0, step=1, key=CAMPO_QTD)
+        qtd = st.number_input("Qtd em manutenção", min_value=0, step=1, key=CAMPO_QTD)
 
     percentual = _calcular_percentual(int(qtd), int(frota))
     with col_percentual:
@@ -551,10 +578,7 @@ def render_entrada_dados(df_base: pd.DataFrame) -> None:
         qtd=int(qtd),
     )
     if _existe_lancamento_mes(df_base, data_ref, contrato, operadora, equipamento):
-        erros.append(
-            "Ja existe lancamento para este mes, contrato, operadora e equipamento. "
-            "Nao foi salvo para evitar duplicidade."
-        )
+        erros.append(MENSAGEM_LANCAMENTO_DUPLICADO)
     if erros:
         for erro in erros:
             st.error(erro)
@@ -575,10 +599,14 @@ def render_entrada_dados(df_base: pd.DataFrame) -> None:
     }
 
     try:
-        salvar_lancamento_manutencao(dados)
+        gravou = salvar_lancamento_manutencao(dados)
     # Fronteira da UI para falhas de configuracao, conexao, transacao e SQL.
     except Exception as error:  # noqa: BLE001
-        st.error(f"Erro ao salvar lancamento: {error}")
+        st.error(f"Erro ao salvar lançamento: {error}")
+        return
+
+    if not gravou:
+        st.error(MENSAGEM_LANCAMENTO_DUPLICADO)
         return
 
     st.session_state[FLAG_RESET_CAMPOS] = True

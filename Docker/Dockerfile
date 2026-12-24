@@ -32,6 +32,6 @@ RUN pip install --no-cache-dir -r Python/requirements.txt
 
 COPY Python ./Python
 
-EXPOSE 8503
+EXPOSE 8501
 
 CMD ["streamlit", "run", "Python/app.py", "--server.address=0.0.0.0", "--server.port=8501"]

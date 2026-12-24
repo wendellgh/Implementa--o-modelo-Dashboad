@@ -1,22 +1,38 @@
 import importlib.util
 import tempfile
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pandas as pd
 import streamlit as st
 from dashboard.analise_falhas import render_analise_falhas
 from dashboard.auth import render_login, usuario_eh_admin
-from dashboard.config import APP_TITLE, PAGE_CONFIG, SERVICOS_MANUTENCAO_FILIAL_LABEL
+from dashboard.carga import ResultadoCarga
+from dashboard.config import (
+    ANALISE_FALHAS_MENU_ITEM,
+    APP_TITLE,
+    CONSULTA_FILIAL_MG_MENU_ITEM,
+    CONTANDO_FROTA_MENU_ITEM,
+    DASHBOARD_2_MENU_ITEM,
+    ENTRADA_DADOS_MENU_ITEM,
+    MANUTENCAO_FILIAL_MENU_ITEM,
+    ORACLE_DESTBOAD_MENU_ITEM,
+    PAGE_CONFIG,
+    SERVICOS_EXECUTADOS_MENU_ITEM,
+)
 from dashboard.data import (
     MOTIVO_ORCAMENTO_SEM_ITEM_BASE,
     MOTIVO_PENDENCIA_ITEMIZACAO,
     carregar_base,
     carregar_base_outra_tabela,
+    carregar_os_e_servicos,
     carregar_os_fora_criterio_no_periodo,
     carregar_os_no_periodo,
+    carregar_servicos_com_status,
     carregar_servicos_executados_oracle,
+    contar_orcamentos,
     limpar_cache_servicos_executados,
     montar_equipamentos_por_contrato,
     montar_equipamentos_por_operadora,
@@ -24,19 +40,25 @@ from dashboard.data import (
     montar_frota_contrato_por_mes,
     montar_manutencao_por_contrato,
     montar_manutencao_por_operadora,
+    montar_manutencao_por_praca,
     montar_os_por_cliente,
     montar_resumo_equipamento,
     montar_servicos_executados_por_tipo,
     montar_tabela_evolucao,
 )
 from dashboard.data_entry import render_entrada_dados
-from dashboard.database import get_db_diagnostics, get_db_target_label
+from dashboard.database import (
+    get_db_diagnostics,
+    get_db_target_info,
+    get_db_target_label,
+)
 from dashboard.filters import aplicar_filtros, render_filtros, render_sidebar
 from dashboard.manutencao_filial_teste import render_manutencao_filial_teste
 from dashboard.metrics import (
     calcular_kpis,
     render_indicadores_servicos_executados,
     render_kpis,
+    render_kpis_ocorrencias,
 )
 from dashboard.styles import aplicar_estilos_globais, render_titulo_principal
 from dashboard.tables import (
@@ -48,61 +70,53 @@ from dashboard.tables import (
 from dashboard.utils_otimizacoes import (
     cachear_normalizacoes,
     compactar_texto_busca,
+    formatar_inteiro,
     normalizar_texto_busca,
 )
 from dashboard.visualizations import (
     render_analise_operadora_charts,
+    render_dashboard_2_charts,
     render_dashboard_charts,
     render_drill_down,
     render_drill_down_os,
     render_frota_contrato_chart,
     render_resumo_chart,
 )
-
-ENTRADA_DADOS_MENU_ITEM = "Entrada de Dados"
-MANUTENCAO_FILIAL_MENU_ITEM = SERVICOS_MANUTENCAO_FILIAL_LABEL
-ORACLE_DESTBOAD_MENU_ITEM = "Dados da Manutenção - Oracle"
-CONSULTA_FILIAL_MG_MENU_ITEM = "Consulta Filial MG"
-ANALISE_FALHAS_MENU_ITEM = "Análise de Falhas"
-CSV_SERVICOS_EXTERNO_RELATIVO = Path("Importacoes") / "bsa_serv_exce.csv"
-CSV_BASE_HISTORICA_RELATIVO = Path("Importacoes") / "Basehistorica.csv"
-FUSO_HORARIO_APLICACAO = ZoneInfo("America/Sao_Paulo")
-IMPORTADOR_BASE_HISTORICA_RELATIVO = (
-    Path("Importacoes") / "importacao_historico_manutencao.py"
+from Oracle.arquivo_destboad import ArquivoDestboadError
+from Oracle.servicos_executados_pipeline import (
+    CSV_DESTBOAD_BRUTO,
+    CSV_SERVICOS_EXECUTADOS,
+    carregar_servicos_executados_csv,
+    obter_ultima_competencia_servicos,
+    salvar_servicos_executados_csv,
+    transformar_destboad_em_servicos_executados,
 )
 
+FUSO_HORARIO_APLICACAO = ZoneInfo("America/Sao_Paulo")
+PASTA_IMPORTACOES = Path(__file__).resolve().parents[1] / "Importacoes"
+CSV_SERVICOS_EXTERNO = PASTA_IMPORTACOES / "bsa_serv_exce.csv"
+CSV_BASE_HISTORICA = PASTA_IMPORTACOES / "Basehistorica.csv"
+IMPORTADOR_BASE_HISTORICA = PASTA_IMPORTACOES / "importacao_historico_manutencao.py"
 
-def _candidatos_arquivo_importacao(caminho_relativo: Path) -> list[Path]:
-    app_path = Path(__file__).resolve()
-    candidatos = [
-        caminho_relativo,
-        Path.cwd() / caminho_relativo,
-        app_path.parents[1] / caminho_relativo,
-        app_path.parent / caminho_relativo,
-    ]
-    return list(dict.fromkeys(candidatos))
-
-
-def _candidatos_csv_servicos_externo_padrao() -> list[Path]:
-    return _candidatos_arquivo_importacao(CSV_SERVICOS_EXTERNO_RELATIVO)
-
-
-def _resolver_csv_servicos_externo_padrao() -> Path | None:
-    for caminho in _candidatos_csv_servicos_externo_padrao():
-        if caminho.exists():
-            return caminho
-    return None
-
-
-def _candidatos_csv_base_historica_padrao() -> list[Path]:
-    return _candidatos_arquivo_importacao(CSV_BASE_HISTORICA_RELATIVO)
-
-
-def _resolver_csv_base_historica_padrao() -> Path | None:
-    for caminho in _candidatos_csv_base_historica_padrao():
-        if caminho.exists():
-            return caminho
-    return None
+MODO_ACRESCENTAR = "Acrescentar somente o que falta"
+MODO_ATUALIZAR = "Atualizar com o arquivo"
+MODO_SUBSTITUIR_MESES = "Substituir os meses do arquivo"
+MODO_SUBSTITUIR_TABELA = "Substituir a tabela inteira"
+AJUDA_MODOS_CARGA = {
+    MODO_ACRESCENTAR: (
+        "grava só as combinações que ainda não existem. Quantidades que mudaram na "
+        "origem não são atualizadas."
+    ),
+    MODO_ATUALIZAR: (
+        "grava o que falta e corrige as quantidades que mudaram. O que existe só no "
+        "banco é mantido."
+    ),
+    MODO_SUBSTITUIR_MESES: (
+        "apaga no banco os meses presentes no arquivo e grava os do arquivo. Os outros "
+        "meses não mudam."
+    ),
+    MODO_SUBSTITUIR_TABELA: "apaga todos os meses antes de gravar o arquivo.",
+}
 
 
 def _equipamento_corresponde(
@@ -143,334 +157,262 @@ def _equipamento_corresponde(
     return False
 
 
-def _carregar_importador_base_historica() -> Callable[..., int]:
-    for caminho in _candidatos_arquivo_importacao(IMPORTADOR_BASE_HISTORICA_RELATIVO):
-        if caminho.exists():
-            spec = importlib.util.spec_from_file_location(
-                "importacao_historico_manutencao",
-                caminho,
-            )
-            if spec is None or spec.loader is None:
-                break
-
-            modulo = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(modulo)
-            return modulo.carregar_csv
-
-    caminhos_tentados = "\n".join(
-        str(caminho)
-        for caminho in _candidatos_arquivo_importacao(
-            IMPORTADOR_BASE_HISTORICA_RELATIVO
+def _importar_base_historica(caminho: Path, **modo: bool) -> ResultadoCarga:
+    """Usa o importador de linha de comando, que fica fora dos pacotes do app."""
+    if not IMPORTADOR_BASE_HISTORICA.is_file():
+        raise FileNotFoundError(
+            f"Importador da base histórica não encontrado: {IMPORTADOR_BASE_HISTORICA}"
         )
+
+    spec = importlib.util.spec_from_file_location(
+        IMPORTADOR_BASE_HISTORICA.stem,
+        IMPORTADOR_BASE_HISTORICA,
     )
-    raise FileNotFoundError(
-        "Importador da Basehistorica nao encontrado. "
-        f"Caminhos verificados:\n{caminhos_tentados}"
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    return modulo.carregar_csv(caminho, **modo)
+
+
+def _render_modo_carga(
+    chave: str,
+    modos: tuple[str, ...],
+    confirmacao_tabela: str = "",
+) -> dict[str, bool] | None:
+    """Pergunta como carregar. Devolve None enquanto falta confirmar a escolha."""
+    modo = st.radio(
+        "Modo de carga no banco",
+        modos,
+        key=f"modo_carga_{chave}",
+        help="\n\n".join(f"**{item}:** {AJUDA_MODOS_CARGA[item]}" for item in modos),
     )
+    if modo == MODO_SUBSTITUIR_TABELA and not st.checkbox(
+        confirmacao_tabela,
+        key=f"confirmar_tabela_{chave}",
+    ):
+        return None
+
+    return {
+        "substituir_tabela": modo == MODO_SUBSTITUIR_TABELA,
+        "substituir_periodos_csv": modo in {MODO_ATUALIZAR, MODO_SUBSTITUIR_MESES},
+    }
 
 
-def _parametros_modo_carga_servicos(modo_carga: str) -> tuple[bool, bool]:
-    substituir_tabela = modo_carga.startswith("Substituir toda")
-    substituir_periodos_csv = modo_carga.startswith("Substituir periodos")
-    return substituir_tabela, substituir_periodos_csv
+def _mostrar_resultado_carga(resultado: ResultadoCarga) -> None:
+    st.success(f"Banco atualizado: {resultado.resumo()}")
+    alerta = resultado.alerta()
+    if alerta:
+        st.warning(alerta)
 
 
-def _formatar_data_br(data_valor: date | None) -> str:
-    if data_valor is None:
-        return "nao encontrada"
-    return data_valor.strftime("%d/%m/%Y")
+def _render_envio_csv(
+    chave: str,
+    rotulo: str,
+    arquivo_padrao: Path,
+    modo: dict[str, bool] | None,
+    carregar: Callable[..., ResultadoCarga],
+    ao_concluir: Callable[[], None],
+) -> None:
+    """Recebe um CSV, ou usa o arquivo padrão do projeto, e carrega no banco."""
+    enviado = st.file_uploader(rotulo, type=["csv"], key=f"upload_{chave}")
+    tem_padrao = arquivo_padrao.is_file()
+    if enviado is None:
+        st.caption(
+            f"Sem envio, será usado o arquivo do projeto: {arquivo_padrao.name}"
+            if tem_padrao
+            else f"Envie um arquivo: {arquivo_padrao} não existe."
+        )
+
+    if not st.button(
+        f"Carregar {enviado.name if enviado is not None else arquivo_padrao.name} no banco",
+        key=f"carregar_{chave}",
+        disabled=modo is None or (enviado is None and not tem_padrao),
+    ):
+        return
+
+    try:
+        with st.spinner("Carregando no banco..."):
+            if enviado is None:
+                resultado = carregar(arquivo_padrao, **modo)
+            else:
+                with tempfile.TemporaryDirectory() as pasta_temp:
+                    caminho = Path(pasta_temp) / Path(enviado.name).name
+                    caminho.write_bytes(enviado.getvalue())
+                    resultado = carregar(caminho, **modo)
+        ao_concluir()
+        _mostrar_resultado_carga(resultado)
+    # Fronteira da UI para leitura, validacao e persistencia do CSV.
+    except Exception as erro:  # noqa: BLE001
+        st.error("Erro ao carregar o arquivo. O banco não foi alterado.")
+        st.exception(erro)
+
+
+def _descrever_ultima_competencia() -> str:
+    try:
+        ultima = obter_ultima_competencia_servicos()
+    # Fronteira da UI: a tela continua util sem esta informacao.
+    except Exception as erro:  # noqa: BLE001
+        return f"Não foi possível conferir o último mês no banco: {erro}"
+
+    mes = "nenhum" if ultima is None else ultima.strftime("%m/%Y")
+    return f"Último mês no banco ({get_db_target_info()['title']}): {mes}"
+
+
+def _consultar_destboad(
+    data_inicio: date | None,
+    modo: dict[str, bool] | None,
+) -> None:
+    from Oracle.repositorio_oracle import atualizar_destboad_csv
+
+    with st.spinner("Consultando o Oracle..."):
+        atualizacao = atualizar_destboad_csv(CSV_DESTBOAD_BRUTO, data_inicio)
+        df_servicos = transformar_destboad_em_servicos_executados(atualizacao.dados)
+        salvar_servicos_executados_csv(df_servicos, CSV_SERVICOS_EXECUTADOS)
+
+    st.success(
+        f"Consulta concluída: {formatar_inteiro(atualizacao.registros_consultados)} "
+        f"registros do Oracle, {formatar_inteiro(len(df_servicos))} linhas de serviços."
+    )
+    if modo is not None:
+        with st.spinner("Carregando no banco..."):
+            resultado = carregar_servicos_executados_csv(CSV_SERVICOS_EXECUTADOS, **modo)
+        _mostrar_resultado_carga(resultado)
+    limpar_cache_servicos_executados()
+
+    st.dataframe(df_servicos.head(100), width="stretch")
+    for rotulo, caminho in (
+        ("Baixar CSV Oracle bruto", CSV_DESTBOAD_BRUTO),
+        ("Baixar CSV servicos_executados", CSV_SERVICOS_EXECUTADOS),
+    ):
+        # O arquivo so e lido no clique, e o clique nao recarrega a tela.
+        st.download_button(
+            rotulo,
+            data=caminho.read_bytes,
+            file_name=caminho.name,
+            mime="text/csv",
+            on_click="ignore",
+        )
 
 
 def render_consulta_destboad_oracle() -> None:
-    st.subheader("Dados da Manutenção - Oracle")
+    st.subheader(ORACLE_DESTBOAD_MENU_ITEM)
 
     if not usuario_eh_admin():
-        st.warning(
-            "A consulta Oracle esta disponivel apenas para usuarios administradores."
-        )
+        st.warning("A consulta Oracle está disponível apenas para administradores.")
         return
 
     st.info(
-        "Consultar Oracle salva os CSVs localmente. Para atualizar o dashboard, "
-        "mantenha a carga no banco habilitada."
+        "A consulta atualiza os arquivos locais. Para atualizar também o dashboard, "
+        "mantenha a carga no banco marcada."
     )
+    st.caption(_descrever_ultima_competencia())
 
-    ultima_data_banco = None
-    try:
-        from Oracle.servicos_executados_pipeline import (
-            obter_ultima_data_servicos_executados,
-        )
-
-        ultima_data_banco = obter_ultima_data_servicos_executados()
-    # Fronteira da UI: a origem pode falhar por importacao, conexao ou consulta.
-    except Exception as erro:  # noqa: BLE001
-        st.warning("Nao foi possivel conferir a ultima data do banco.")
-        st.caption(str(erro))
-
-    st.caption(
-        "Ultima data encontrada no banco: "
-        f"{_formatar_data_br(ultima_data_banco)}"
-    )
-
+    hoje = datetime.now(FUSO_HORARIO_APLICACAO).date()
     filtrar_por_abertura = st.checkbox(
-        "Filtrar consulta Oracle por ABERTURA_OS",
-        value=ultima_data_banco is not None,
+        "Consultar somente OS abertas a partir de uma data",
         help=(
-            "Quando ativo, a consulta busca no Oracle somente registros com "
-            "ABERTURA_OS maior ou igual a data informada."
+            "Deixa a consulta mais rápida. As OS abertas antes da data continuam no "
+            "arquivo, mas sem as mudanças feitas no Oracle desde a última consulta "
+            "completa."
         ),
     )
-    data_inicio_oracle = st.date_input(
-        "ABERTURA_OS a partir de",
-        value=ultima_data_banco or datetime.now(FUSO_HORARIO_APLICACAO).date(),
+    data_inicio = st.date_input(
+        "OS abertas a partir de",
+        value=hoje - timedelta(days=365),
+        max_value=hoje,
         format="DD/MM/YYYY",
         disabled=not filtrar_por_abertura,
     )
 
-    carregar_apos_consulta = st.checkbox("Carregar no banco apos consultar", value=True)
-    modo_carga = st.radio(
-        "Modo de carga no banco",
-        [
-            "Acrescentar somente ausentes",
-            "Substituir periodos do CSV",
-            "Substituir toda a tabela servicos_executados",
-        ],
-        help=(
-            "Acrescentar somente ausentes compara o CSV com o banco e insere "
-            "apenas registros que ainda nao existem."
-        ),
-    )
-    substituir_tabela, substituir_periodos_csv = _parametros_modo_carga_servicos(
-        modo_carga
+    carregar_apos_consulta = st.checkbox("Carregar no banco após consultar", value=True)
+    modo = _render_modo_carga(
+        "oracle",
+        (MODO_SUBSTITUIR_MESES, MODO_ACRESCENTAR, MODO_SUBSTITUIR_TABELA),
+        "Confirmo que a tabela servicos_executados será apagada, inclusive os dados "
+        "que vieram do CSV externo.",
     )
 
-    if st.button("Consultar Oracle", type="primary"):
+    if st.button(
+        "Consultar Oracle",
+        type="primary",
+        disabled=carregar_apos_consulta and modo is None,
+    ):
         try:
-            from Oracle.repositorio_oracle import consultar_destboad_dataframe
-            from Oracle.servicos_executados_pipeline import (
-                CSV_DESTBOAD_BRUTO,
-                CSV_SERVICOS_EXECUTADOS,
-                carregar_servicos_executados_csv,
-                salvar_servicos_executados_csv,
-                transformar_destboad_em_servicos_executados,
+            _consultar_destboad(
+                data_inicio if filtrar_por_abertura else None,
+                modo if carregar_apos_consulta else None,
             )
-
-            data_inicio = data_inicio_oracle if filtrar_por_abertura else None
-            df_destboad = consultar_destboad_dataframe(data_inicio=data_inicio)
-
-            CSV_DESTBOAD_BRUTO.parent.mkdir(parents=True, exist_ok=True)
-            df_destboad.to_csv(CSV_DESTBOAD_BRUTO, index=False, encoding="utf-8-sig")
-
-            df_servicos = transformar_destboad_em_servicos_executados(df_destboad)
-            salvar_servicos_executados_csv(df_servicos, CSV_SERVICOS_EXECUTADOS)
-
-            st.success(
-                "Consulta realizada com sucesso. "
-                f"Registros Oracle: {len(df_destboad)} | "
-                f"linhas para servicos_executados: {len(df_servicos)}"
-            )
-            st.caption(f"CSV bruto salvo em: {CSV_DESTBOAD_BRUTO}")
-            st.caption(f"CSV para carga salvo em: {CSV_SERVICOS_EXECUTADOS}")
-
-            st.dataframe(df_servicos.head(100), width="stretch")
-
-            if carregar_apos_consulta:
-                total_carregado = carregar_servicos_executados_csv(
-                    CSV_SERVICOS_EXECUTADOS,
-                    substituir_tabela=substituir_tabela,
-                    substituir_periodos_csv=substituir_periodos_csv,
-                )
-                limpar_cache_servicos_executados()
-                st.success(f"Banco atualizado. Linhas carregadas: {total_carregado}")
-
-            csv_oracle = df_destboad.to_csv(index=False).encode("utf-8-sig")
-            st.download_button(
-                "Baixar CSV Oracle bruto",
-                data=csv_oracle,
-                file_name="saida_oracle_destboad.csv",
-                mime="text/csv",
-            )
-
-            csv_servicos = df_servicos.to_csv(sep=";", index=False).encode("utf-8-sig")
-            st.download_button(
-                "Baixar CSV servicos_executados",
-                data=csv_servicos,
-                file_name="servicos_executados.csv",
-                mime="text/csv",
-            )
-
         # Fronteira da UI para erros combinados de Oracle, CSV e banco.
         except Exception as erro:  # noqa: BLE001
-            st.error("Erro ao consultar Oracle.")
+            st.error("A atualização não foi concluída.")
             st.exception(erro)
 
-    if st.button("Carregar CSV no banco"):
+    tem_csv = CSV_SERVICOS_EXECUTADOS.is_file()
+    if st.button("Carregar último CSV no banco", disabled=modo is None or not tem_csv):
         try:
-            from Oracle.servicos_executados_pipeline import (
-                CSV_SERVICOS_EXECUTADOS,
-                carregar_servicos_executados_csv,
-            )
-
-            total_carregado = carregar_servicos_executados_csv(
-                CSV_SERVICOS_EXECUTADOS,
-                substituir_tabela=substituir_tabela,
-                substituir_periodos_csv=substituir_periodos_csv,
-            )
+            with st.spinner("Carregando no banco..."):
+                resultado = carregar_servicos_executados_csv(
+                    CSV_SERVICOS_EXECUTADOS,
+                    **modo,
+                )
             limpar_cache_servicos_executados()
-            st.success(f"Carga concluida. Linhas carregadas: {total_carregado}")
-        # Fronteira da UI para importacao opcional e carga do CSV.
+            _mostrar_resultado_carga(resultado)
+        # Fronteira da UI para leitura e carga do CSV.
         except Exception as erro:  # noqa: BLE001
-            st.error("Erro ao carregar CSV local.")
+            st.error("Erro ao carregar o CSV. O banco não foi alterado.")
             st.exception(erro)
+    if tem_csv:
+        gerado_em = datetime.fromtimestamp(
+            CSV_SERVICOS_EXECUTADOS.stat().st_mtime,
+            FUSO_HORARIO_APLICACAO,
+        )
+        st.caption(f"Último CSV gerado em {gerado_em:%d/%m/%Y às %H:%M}.")
 
     st.divider()
     st.subheader("Importar CSV externo")
     st.caption(
-        "Use para carregar dados complementares que vieram de fora, como "
-        "`Importacoes/bsa_serv_exce.csv`."
+        "Para serviços executados que não vieram do Oracle. Esta carga nunca altera "
+        "os dados do Oracle."
     )
-    csv_externo_padrao = _resolver_csv_servicos_externo_padrao()
-    csv_externo = st.file_uploader(
+    modo_externo = _render_modo_carga(
+        "externo",
+        (MODO_ACRESCENTAR, MODO_SUBSTITUIR_MESES),
+    )
+    _render_envio_csv(
+        "servicos_externo",
         "Enviar CSV externo de serviços executados",
-        type=["csv"],
-        help=(
-            "Se nenhum arquivo for enviado, o botão usa o arquivo padrão "
-            f"{CSV_SERVICOS_EXTERNO_RELATIVO}."
-        ),
+        CSV_SERVICOS_EXTERNO,
+        modo_externo,
+        carregar_servicos_executados_csv,
+        limpar_cache_servicos_executados,
     )
-    if csv_externo_padrao is None:
-        st.caption(f"Arquivo padrão: {CSV_SERVICOS_EXTERNO_RELATIVO}")
-    else:
-        st.caption(f"Arquivo padrão encontrado: {csv_externo_padrao}")
-
-    if st.button("Carregar CSV externo no banco"):
-        try:
-            from Oracle.servicos_executados_pipeline import (
-                carregar_servicos_executados_csv,
-            )
-
-            if csv_externo is None:
-                if csv_externo_padrao is None:
-                    caminhos_tentados = "\n".join(
-                        str(caminho)
-                        for caminho in _candidatos_csv_servicos_externo_padrao()
-                    )
-                    st.warning("Arquivo padrão não encontrado. Caminhos verificados:")
-                    st.code(caminhos_tentados)
-                    return
-
-                caminho_csv_externo = csv_externo_padrao
-                total_carregado = carregar_servicos_executados_csv(
-                    caminho_csv_externo,
-                    substituir_tabela=substituir_tabela,
-                    substituir_periodos_csv=substituir_periodos_csv,
-                )
-            else:
-                with tempfile.TemporaryDirectory() as pasta_temp:
-                    caminho_csv_externo = Path(pasta_temp) / Path(csv_externo.name).name
-                    caminho_csv_externo.write_bytes(csv_externo.getvalue())
-                    total_carregado = carregar_servicos_executados_csv(
-                        caminho_csv_externo,
-                        substituir_tabela=substituir_tabela,
-                        substituir_periodos_csv=substituir_periodos_csv,
-                    )
-
-            limpar_cache_servicos_executados()
-            st.success(f"CSV externo carregado. Linhas carregadas: {total_carregado}")
-        # Fronteira da UI para leitura, validacao e persistencia do CSV.
-        except Exception as erro:  # noqa: BLE001
-            st.error("Erro ao carregar CSV externo.")
-            st.exception(erro)
 
     st.divider()
-    st.subheader("Teste: Importar Basehistorica.csv")
+    st.subheader("Importar base histórica")
     st.caption(
-        "Use parama base histórica de teste em `base_historica_manutencao`."
+        "Grava em `base_historica_manutencao`, a tabela que alimenta os gráficos de "
+        "manutenção e frota."
     )
-    modo_carga_base = st.radio(
-        "Modo de carga da Basehistorica",
-        [
-            "Acrescentar somente ausentes da Basehistorica",
-            "Substituir periodos da Basehistorica",
-            "Substituir toda a tabela base_historica_manutencao",
-        ],
-        help=(
-            "Acrescentar somente ausentes compara o CSV com o banco e insere "
-            "apenas registros que ainda nao existem."
-        ),
+    modo_base = _render_modo_carga(
+        "base_historica",
+        (MODO_ACRESCENTAR, MODO_ATUALIZAR, MODO_SUBSTITUIR_TABELA),
+        "Confirmo que a tabela base_historica_manutencao será apagada, inclusive os "
+        "lançamentos feitos na tela Entrada de Dados.",
     )
-    substituir_tabela_base = modo_carga_base.startswith("Substituir toda")
-    substituir_periodos_base = modo_carga_base.startswith("Substituir periodos")
-
-    csv_base_historica_padrao = _resolver_csv_base_historica_padrao()
-    csv_base_historica = st.file_uploader(
+    _render_envio_csv(
+        "base_historica",
         "Enviar Basehistorica.csv",
-        type=["csv"],
-        key="upload_basehistorica_teste",
-        help=(
-            "Se nenhum arquivo for enviado, o botão usa o arquivo padrão "
-            f"{CSV_BASE_HISTORICA_RELATIVO}."
-        ),
+        CSV_BASE_HISTORICA,
+        modo_base,
+        _importar_base_historica,
+        carregar_base.clear,
     )
-    if csv_base_historica_padrao is None:
-        st.caption(f"Arquivo padrão: {CSV_BASE_HISTORICA_RELATIVO}")
-    else:
-        st.caption(f"Arquivo padrão encontrado: {csv_base_historica_padrao}")
-
-    if st.button("Carregar Basehistorica.csv de teste no banco"):
-        try:
-            carregar_csv = _carregar_importador_base_historica()
-
-            if csv_base_historica is None:
-                if csv_base_historica_padrao is None:
-                    caminhos_tentados = "\n".join(
-                        str(caminho)
-                        for caminho in _candidatos_csv_base_historica_padrao()
-                    )
-                    st.warning(
-                        "Basehistorica.csv padrão não encontrada. Caminhos verificados:" 
-                    )
-                    st.code(caminhos_tentados)
-                    return
-
-                caminho_base_historica = csv_base_historica_padrao
-                total_carregado = carregar_csv(
-                    caminho_base_historica,
-                    substituir_tabela=substituir_tabela_base,
-                    substituir_periodos_csv=substituir_periodos_base,
-                    chunksize=5000,
-                )
-            else:
-                with tempfile.TemporaryDirectory() as pasta_temp:
-                    caminho_base_historica = (
-                        Path(pasta_temp) / Path(csv_base_historica.name).name
-                    )
-                    caminho_base_historica.write_bytes(csv_base_historica.getvalue())
-                    total_carregado = carregar_csv(
-                        caminho_base_historica,
-                        substituir_tabela=substituir_tabela_base,
-                        substituir_periodos_csv=substituir_periodos_base,
-                        chunksize=5000,
-                    )
-
-            carregar_base.clear()
-            st.success(
-                "Basehistorica.csv carregado para teste. "
-                f"Linhas carregadas: {total_carregado}"
-            )
-        # Fronteira da UI para importacao dinamica e carga da base historica.
-        except Exception as erro:  # noqa: BLE001
-            st.error("Erro ao carregar Basehistorica.csv.")
-            st.exception(erro)
 
 
 def render_consulta_filial_mg() -> None:
     st.subheader(CONSULTA_FILIAL_MG_MENU_ITEM)
 
     if not usuario_eh_admin():
-        st.warning(
-            "A consulta Oracle esta disponivel apenas para usuarios administradores."
-        )
+        st.warning("A consulta Oracle está disponível apenas para administradores.")
         return
 
     st.info(
@@ -480,6 +422,7 @@ def render_consulta_filial_mg() -> None:
 
     if st.button("Consultar Filial MG e salvar CSV", type="primary"):
         try:
+            from Oracle.arquivo_destboad import gravar_csv_atomico
             from Oracle.repositorio_oracle import (
                 DEFAULT_OS_BHZ_CSV,
                 consultar_os_bhz_dataframe,
@@ -487,16 +430,17 @@ def render_consulta_filial_mg() -> None:
 
             with st.spinner("Consultando Filial MG no Oracle..."):
                 df_os_bhz = consultar_os_bhz_dataframe()
-                DEFAULT_OS_BHZ_CSV.parent.mkdir(parents=True, exist_ok=True)
-                df_os_bhz.to_csv(
-                    DEFAULT_OS_BHZ_CSV,
-                    index=False,
-                    encoding="utf-8-sig",
-                )
+                if df_os_bhz.empty:
+                    st.warning(
+                        "O Oracle não devolveu nenhum registro. O CSV anterior foi "
+                        "mantido."
+                    )
+                    return
+                gravar_csv_atomico(df_os_bhz, DEFAULT_OS_BHZ_CSV)
 
             st.success(
-                "Consulta realizada e CSV salvo com sucesso. "
-                f"Registros Oracle: {len(df_os_bhz)}"
+                "Consulta realizada e CSV salvo: "
+                f"{formatar_inteiro(len(df_os_bhz))} registros."
             )
             st.caption(f"CSV salvo em: {DEFAULT_OS_BHZ_CSV}")
             st.dataframe(
@@ -506,9 +450,10 @@ def render_consulta_filial_mg() -> None:
             )
             st.download_button(
                 "Baixar CSV da Filial MG",
-                data=DEFAULT_OS_BHZ_CSV.read_bytes(),
+                data=DEFAULT_OS_BHZ_CSV.read_bytes,
                 file_name=DEFAULT_OS_BHZ_CSV.name,
                 mime="text/csv",
+                on_click="ignore",
             )
         # Fronteira da UI para falhas de conexao, consulta e gravacao do CSV.
         except Exception as erro:  # noqa: BLE001
@@ -516,30 +461,37 @@ def render_consulta_filial_mg() -> None:
             st.exception(erro)
 
 
-def montar_servicos_executados_dashboard(filtros: dict[str, object]):
+def montar_servicos_executados_dashboard(
+    filtros: dict[str, object],
+) -> tuple[pd.DataFrame | None, bool]:
+    """Serviços por tipo, e se eles são de todo o histórico em vez do período."""
     try:
         df_servicos = carregar_base_outra_tabela()
     # Mantem o restante do dashboard disponivel se esta fonte falhar.
     except Exception as erro:  # noqa: BLE001
         st.warning(f"Erro ao carregar servicos_executados: {erro}")
-        return None
+        return None, False
 
     if df_servicos.empty:
-        return None
+        return None, False
 
-    servicos_filtrados = _aplicar_filtros_servicos_dashboard(df_servicos, filtros)
-    if servicos_filtrados.empty and filtros.get("periodo"):
-        filtros_sem_periodo = dict(filtros)
-        filtros_sem_periodo["periodo"] = None
-        servicos_filtrados = _aplicar_filtros_servicos_dashboard(
+    servicos = _aplicar_filtros_servicos_dashboard(df_servicos, filtros)
+    fora_do_periodo = servicos.empty
+    if fora_do_periodo:
+        servicos = _aplicar_filtros_servicos_dashboard(
             df_servicos,
-            filtros_sem_periodo,
+            {**filtros, "periodo": None},
         )
 
-    return montar_servicos_executados_por_tipo(servicos_filtrados)
+    return montar_servicos_executados_por_tipo(servicos), (
+        fora_do_periodo and not servicos.empty
+    )
 
 
-def _aplicar_filtros_servicos_dashboard(df_servicos, filtros: dict[str, object]):
+def _aplicar_filtros_servicos_dashboard(
+    df_servicos: pd.DataFrame,
+    filtros: dict[str, object],
+) -> pd.DataFrame:
     servicos_filtrados = aplicar_filtros(df_servicos, filtros)
     filtro_equipamento = filtros.get("filtro_equipamento", [])
 
@@ -576,18 +528,205 @@ def _aplicar_filtros_servicos_dashboard(df_servicos, filtros: dict[str, object])
     return servicos_por_equipamento
 
 
-def main() -> None:
-    st.set_page_config(**PAGE_CONFIG)
-    aplicar_estilos_globais()
-    render_login()
+def _render_pagina_dashboard(df_base: pd.DataFrame) -> None:
+    filtros = render_filtros(df_base, "Dashboard")
+    df_filtrado = aplicar_filtros(df_base, filtros)
+    resumo = montar_resumo_equipamento(df_filtrado)
+    evolucao_12_meses = montar_evolucao_mensal(
+        aplicar_filtros(df_base, {**filtros, "periodo": None}),
+        limite_meses=12,
+    )
+    servicos, servicos_fora_do_periodo = montar_servicos_executados_dashboard(filtros)
 
+    render_kpis(calcular_kpis(resumo, evolucao_12_meses))
+    st.write("")
+    render_dashboard_charts(
+        resumo,
+        evolucao_12_meses,
+        montar_evolucao_mensal(df_filtrado, periodo=filtros["periodo"]),
+        montar_manutencao_por_contrato(df_filtrado),
+        montar_equipamentos_por_contrato(df_filtrado),
+        servicos,
+        montar_manutencao_por_operadora(df_filtrado),
+        servicos_fora_do_periodo=servicos_fora_do_periodo,
+    )
+
+
+def _render_pagina_dashboard_2() -> None:
+    """Dashboard de teste: conta as OS do Oracle em vez da base histórica."""
+    try:
+        ocorrencias, servicos = carregar_os_e_servicos()
+    except (ArquivoDestboadError, FileNotFoundError) as erro:
+        st.error(str(erro))
+        return
+
+    filtros = render_filtros(ocorrencias, DASHBOARD_2_MENU_ITEM)
+    filtradas = aplicar_filtros(ocorrencias, filtros)
+
+    # O mes atual ainda esta incompleto e puxaria a media anual para baixo.
+    mes_atual = pd.Timestamp(datetime.now(FUSO_HORARIO_APLICACAO).date()).replace(day=1)
+    ultimo_mes = min(
+        ocorrencias["data_competencia"].max(),
+        mes_atual - pd.DateOffset(months=1),
+    )
+    evolucao_12_meses = montar_evolucao_mensal(
+        aplicar_filtros(ocorrencias, {**filtros, "periodo": None}),
+        periodo=(ultimo_mes - pd.DateOffset(months=11), ultimo_mes),
+    )
+    evolucao_periodo = montar_evolucao_mensal(filtradas, periodo=filtros["periodo"])
+
+    st.caption(
+        "Página de teste. Conta as linhas do Oracle com ABA_ITEM = 1 e o status "
+        "escolhido no filtro, no mês de abertura."
+    )
+    render_kpis_ocorrencias(
+        calcular_kpis(evolucao_periodo, evolucao_12_meses),
+        contar_orcamentos(ocorrencias, filtros),
+    )
+    st.write("")
+    render_dashboard_2_charts(
+        montar_resumo_equipamento(filtradas),
+        evolucao_12_meses,
+        evolucao_periodo,
+        montar_manutencao_por_contrato(filtradas),
+        montar_manutencao_por_praca(filtradas),
+        montar_servicos_executados_por_tipo(aplicar_filtros(servicos, filtros)),
+    )
+
+
+def _render_pagina_resumo(df_base: pd.DataFrame) -> None:
+    filtros = render_filtros(df_base, "Resumo")
+    resumo = montar_resumo_equipamento(aplicar_filtros(df_base, filtros))
+    render_resumo_chart(resumo)
+    render_tabela_resumo(resumo)
+
+
+def _render_pagina_operadora(df_base: pd.DataFrame) -> None:
+    filtros = render_filtros(df_base, "Análise por Operadora")
+    df_filtrado = aplicar_filtros(df_base, filtros)
+    render_analise_operadora_charts(
+        montar_manutencao_por_operadora(df_filtrado),
+        montar_equipamentos_por_operadora(df_filtrado),
+    )
+
+
+def _render_pagina_tabela(df_base: pd.DataFrame) -> None:
+    filtros = render_filtros(df_base, "Tabela")
+    df_filtrado = aplicar_filtros(df_base, filtros)
+    render_tabela_evolucao(montar_tabela_evolucao(df_filtrado))
+    render_tabela_detalhe(df_filtrado)
+
+
+def _render_pagina_contando_frota(df_base: pd.DataFrame) -> None:
+    filtros = render_filtros(df_base, CONTANDO_FROTA_MENU_ITEM)
+    render_frota_contrato_chart(
+        montar_frota_contrato_por_mes(aplicar_filtros(df_base, filtros))
+    )
+
+
+def _render_pagina_servicos_executados(df_base: pd.DataFrame) -> None:
+    indicadores_area = st.container()
+    filtros = render_filtros(df_base, SERVICOS_EXECUTADOS_MENU_ITEM)
+
+    try:
+        df_servicos = carregar_servicos_com_status()
+    # Sem o arquivo do Oracle, a tabela do banco ainda serve, mas nao tem o status.
+    except (ArquivoDestboadError, FileNotFoundError):
+        df_servicos = carregar_base_outra_tabela()
+        st.warning(
+            "O arquivo do Oracle não pôde ser lido: o total de serviços inclui os de "
+            "orçamentos, e o filtro de status não vale para ele."
+        )
+    if df_servicos.empty:
+        st.warning("Sem dados na tabela servicos_executados.")
+        return
+
+    servicos_filtrados = aplicar_filtros(df_servicos, filtros)
+    total_servicos = int(servicos_filtrados["qtd_servico"].sum())
+    data_inicio_os, data_fim_os = filtros["periodo"]
+
+    os_filtradas = None
+    total_os_periodo = None
+    total_orcamentos = None
+    try:
+        os_periodo = carregar_os_no_periodo(data_inicio_os, data_fim_os)
+        total_orcamentos = contar_orcamentos(os_periodo, filtros)
+        os_filtradas = aplicar_filtros(os_periodo, filtros)
+        total_os_periodo = int(montar_os_por_cliente(os_filtradas)["quantidade_os"].sum())
+    # Mantem os servicos na tela se o arquivo do Oracle nao puder ser lido.
+    except Exception as erro:  # noqa: BLE001
+        st.warning(f"Erro ao carregar OS do arquivo Oracle: {erro}")
+
+    os_fora_criterio = None
+    total_orcamentos_sem_item_base = None
+    total_pendencias_itemizacao = None
+    try:
+        os_fora_criterio = aplicar_filtros(
+            carregar_os_fora_criterio_no_periodo(data_inicio_os, data_fim_os),
+            {**filtros, "filtro_status": []},
+        )
+        motivos = os_fora_criterio["motivo_exclusao"]
+        total_orcamentos_sem_item_base = int(
+            motivos.eq(MOTIVO_ORCAMENTO_SEM_ITEM_BASE).sum()
+        )
+        total_pendencias_itemizacao = int(motivos.eq(MOTIVO_PENDENCIA_ITEMIZACAO).sum())
+    # Mantem os servicos na tela se o arquivo do Oracle nao puder ser lido.
+    except Exception as erro:  # noqa: BLE001
+        st.warning(f"Erro ao classificar OS sem item-base: {erro}")
+
+    with indicadores_area:
+        render_indicadores_servicos_executados(
+            total_servicos,
+            total_os_periodo,
+            total_orcamentos,
+            total_orcamentos_sem_item_base,
+            total_pendencias_itemizacao,
+        )
+    st.write("")
+    render_os_fora_criterio(os_fora_criterio)
+    st.write("")
+    render_drill_down_os(os_filtradas, data_inicio_os, data_fim_os)
+    st.write("")
+    render_drill_down(servicos_filtrados)
+
+
+def _render_pagina_manutencao_filial() -> None:
+    try:
+        df_servicos_oracle = carregar_servicos_executados_oracle()
+    # Fronteira da UI: sem as referencias, o formulario nao tem o que oferecer.
+    except Exception as erro:  # noqa: BLE001
+        st.error(f"Erro ao carregar as referências de serviços do Oracle: {erro}")
+        return
+
+    render_manutencao_filial_teste(df_servicos_oracle)
+
+
+PAGINAS_SEM_BASE_HISTORICA = {
+    DASHBOARD_2_MENU_ITEM: _render_pagina_dashboard_2,
+    MANUTENCAO_FILIAL_MENU_ITEM: _render_pagina_manutencao_filial,
+    ORACLE_DESTBOAD_MENU_ITEM: render_consulta_destboad_oracle,
+    CONSULTA_FILIAL_MG_MENU_ITEM: render_consulta_filial_mg,
+    ANALISE_FALHAS_MENU_ITEM: render_analise_falhas,
+}
+PAGINAS_COM_BASE_HISTORICA = {
+    ENTRADA_DADOS_MENU_ITEM: render_entrada_dados,
+    "Dashboard": _render_pagina_dashboard,
+    "Resumo": _render_pagina_resumo,
+    "Análise por Operadora": _render_pagina_operadora,
+    "Tabela": _render_pagina_tabela,
+    CONTANDO_FROTA_MENU_ITEM: _render_pagina_contando_frota,
+    SERVICOS_EXECUTADOS_MENU_ITEM: _render_pagina_servicos_executados,
+}
+
+
+def _carregar_base_ou_parar() -> pd.DataFrame:
     try:
         df_base = carregar_base()
     # Fronteira principal da UI: exibe diagnostico em vez de encerrar o app.
     except Exception as error:  # noqa: BLE001
         st.error(f"Erro ao carregar dados do banco: {error}")
-        st.caption(f"Destino de conexao detectado: {get_db_target_label()}")
-        st.caption("Diagnostico de secrets/env:")
+        st.caption(f"Destino de conexão detectado: {get_db_target_label()}")
+        st.caption("Diagnóstico de secrets/env:")
         st.json(get_db_diagnostics())
         error_text = str(error).lower()
         if "localhost" in error_text or "connection refused" in error_text:
@@ -598,175 +737,30 @@ def main() -> None:
         st.stop()
 
     if df_base.empty:
-        st.warning("Sem dados na tabela base_historica_manutencao.")
+        st.warning(
+            "Sem dados na tabela base_historica_manutencao. Um administrador pode "
+            f"carregá-los na página {ORACLE_DESTBOAD_MENU_ITEM}."
+        )
         st.stop()
 
-    menu = render_sidebar(df_base)
+    return df_base
+
+
+def main() -> None:
+    st.set_page_config(**PAGE_CONFIG)
+    aplicar_estilos_globais()
+    render_login()
+
+    menu = render_sidebar()
     render_titulo_principal(APP_TITLE)
 
-    if menu == ENTRADA_DADOS_MENU_ITEM:
-        render_entrada_dados(df_base)
+    # Estas paginas continuam acessiveis com a base vazia: e por uma delas que os
+    # dados entram.
+    if menu in PAGINAS_SEM_BASE_HISTORICA:
+        PAGINAS_SEM_BASE_HISTORICA[menu]()
         return
 
-    if menu == MANUTENCAO_FILIAL_MENU_ITEM:
-        try:
-            df_servicos_oracle = carregar_servicos_executados_oracle()
-        except Exception as error:  # noqa: BLE001
-            st.error(f"Erro ao carregar as referências de serviços do Oracle: {error}")
-            return
-
-        render_manutencao_filial_teste(df_servicos_oracle)
-        return
-
-    if menu == ORACLE_DESTBOAD_MENU_ITEM:
-        render_consulta_destboad_oracle()
-        return
-
-    if menu == CONSULTA_FILIAL_MG_MENU_ITEM:
-        render_consulta_filial_mg()
-        return
-
-    if menu == ANALISE_FALHAS_MENU_ITEM:
-        render_analise_falhas()
-        return
-
-    if menu == "Dashboard":
-        filtros_area = st.container()
-        with filtros_area:
-            filtros = render_filtros(df_base, menu)
-        kpis_area = st.container()
-    elif menu == "Serviços Executados - Teste":
-        total_servicos_area = st.container()
-        filtros_area = st.container()
-        with filtros_area:
-            filtros = render_filtros(df_base, menu)
-    else:
-        filtros = render_filtros(df_base, menu)
-
-    df_filtrado = aplicar_filtros(df_base, filtros)
-
-    # Otimização: Reutilizar resultado anterior ao invés de filtrar novamente
-    # Se há período, criar versão sem período filtrando do resultado anterior
-    if filtros.get("periodo"):
-        filtros_sem_periodo = {**filtros, "periodo": None}
-        # Aplicar filtros que não sejam período
-        df_filtrado_sem_periodo = df_base.copy()
-        for chave in ["filtro_contrato", "filtro_operadora", "filtro_equipamento", "filtro_coordenacao", "filtro_praca"]:
-            valores = filtros_sem_periodo.get(chave, [])
-            if valores and chave.replace("filtro_", "") in df_filtrado_sem_periodo.columns:
-                col_name = chave.replace("filtro_", "")
-                df_filtrado_sem_periodo = df_filtrado_sem_periodo[
-                    df_filtrado_sem_periodo[col_name].isin(valores)
-                ]
-    else:
-        df_filtrado_sem_periodo = df_filtrado
-
-    resumo = montar_resumo_equipamento(df_filtrado)
-    equipamentos_contrato = montar_equipamentos_por_contrato(df_filtrado)
-    evolucao_mensal_12_meses = montar_evolucao_mensal(
-        df_filtrado_sem_periodo,
-        limite_meses=12,
-    )
-    evolucao_mensal_periodo = montar_evolucao_mensal(
-        df_filtrado,
-        periodo=filtros.get("periodo"),
-    )
-    evolucao_tabela = montar_tabela_evolucao(df_filtrado)
-    frota_contrato = montar_frota_contrato_por_mes(df_filtrado)
-    manutencao_contrato = montar_manutencao_por_contrato(df_filtrado)
-    manutencao_operadora = montar_manutencao_por_operadora(df_filtrado)
-    equipamentos_operadora = montar_equipamentos_por_operadora(df_filtrado)
-
-    if menu == "Dashboard":
-        kpis = calcular_kpis(resumo, evolucao_mensal_12_meses)
-        servicos_resumo_dashboard = montar_servicos_executados_dashboard(filtros)
-        with kpis_area:
-            render_kpis(kpis)
-        st.write("")
-        render_dashboard_charts(
-            resumo,
-            evolucao_mensal_12_meses,
-            evolucao_mensal_periodo,
-            manutencao_contrato,
-            equipamentos_contrato,
-            servicos_resumo_dashboard,
-            manutencao_operadora,
-        )
-    elif menu == "Resumo":
-        render_resumo_chart(resumo)
-        render_tabela_resumo(resumo)
-    elif menu == "Análise por Operadora":
-        render_analise_operadora_charts(
-            manutencao_operadora,
-            equipamentos_operadora,
-        )
-    elif menu in {"Contando Frota - Teste", "Contando Frota - Teste."}:
-        render_frota_contrato_chart(frota_contrato)
-    elif menu =="Serviços Executados - Teste":
-        df_servicos = carregar_base_outra_tabela()
-        if df_servicos.empty:
-            st.warning("Sem dados na tabela servico_executado.")
-            st.stop()
-
-        servicos_filtrados = aplicar_filtros(df_servicos, filtros)
-        total_servicos = int(servicos_filtrados["qtd_servico"].sum())
-        data_inicio_os, data_fim_os = filtros["periodo"]
-        os_fora_criterio_filtradas = None
-        total_orcamentos_sem_item_base = None
-        total_pendencias_itemizacao = None
-        try:
-            os_periodo = carregar_os_no_periodo(
-                data_inicio_os,
-                data_fim_os,
-            )
-            os_filtradas = aplicar_filtros(os_periodo, filtros)
-            os_por_cliente = montar_os_por_cliente(os_filtradas)
-            total_os_periodo = int(os_por_cliente["quantidade_os"].sum())
-        except Exception as erro:  # noqa: BLE001
-            os_filtradas = None
-            os_por_cliente = None
-            total_os_periodo = None
-            st.warning(f"Erro ao carregar OS do arquivo Oracle: {erro}")
-
-        try:
-            os_fora_criterio = carregar_os_fora_criterio_no_periodo(
-                data_inicio_os,
-                data_fim_os,
-            )
-            os_fora_criterio_filtradas = aplicar_filtros(
-                os_fora_criterio,
-                filtros,
-            )
-            motivos = os_fora_criterio_filtradas["motivo_exclusao"]
-            total_orcamentos_sem_item_base = int(
-                motivos.eq(MOTIVO_ORCAMENTO_SEM_ITEM_BASE).sum()
-            )
-            total_pendencias_itemizacao = int(
-                motivos.eq(MOTIVO_PENDENCIA_ITEMIZACAO).sum()
-            )
-        except Exception as erro:  # noqa: BLE001
-            st.warning(f"Erro ao classificar OS sem item-base: {erro}")
-
-        with total_servicos_area:
-            render_indicadores_servicos_executados(
-                total_servicos,
-                total_os_periodo,
-                total_orcamentos_sem_item_base,
-                total_pendencias_itemizacao,
-            )
-        st.write("")
-        render_os_fora_criterio(os_fora_criterio_filtradas)
-        st.write("")
-        render_drill_down_os(
-            os_filtradas,
-            data_inicio_os,
-            data_fim_os,
-        )
-        st.write("")
-        render_drill_down(servicos_filtrados)
-    else:
-        render_tabela_evolucao(evolucao_tabela)
-        render_tabela_detalhe(df_filtrado)
+    PAGINAS_COM_BASE_HISTORICA[menu](_carregar_base_ou_parar())
 
 
 if __name__ == "__main__":

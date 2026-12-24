@@ -7,6 +7,7 @@ PYTHON_DIR = Path(__file__).resolve().parents[1] / "Python"
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
 
+from dashboard.database import get_db_target_label
 from Oracle.servicos_executados_pipeline import carregar_servicos_executados_csv
 
 
@@ -25,39 +26,37 @@ def parse_args() -> argparse.Namespace:
         dest="append",
         action="store_true",
         help=(
-            "Acrescenta dados sem apagar o restante da tabela. Compara o CSV "
-            "com o banco e insere somente registros ausentes. Este ja e o "
-            "padrao; mantenha para deixar a intencao explicita."
+            "Insere somente as combinacoes que ainda nao existem no banco. Este ja "
+            "e o padrao; mantenha para deixar a intencao explicita."
         ),
     )
     modo.add_argument(
         "--replace-periods",
         action="store_true",
         help=(
-            "Substitui somente os meses presentes no CSV: apaga esses periodos "
-            "no banco e insere novamente."
+            "Substitui os meses presentes no CSV, apenas nas linhas desta mesma "
+            "origem. Os dados do Oracle nos mesmos meses sao preservados."
         ),
     )
     modo.add_argument(
         "--replace-table",
         action="store_true",
-        help="Limpa toda a tabela antes de importar. Use apenas quando quiser recarregar tudo.",
+        help="Apaga a tabela inteira antes de importar, inclusive os dados do Oracle.",
     )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
-    if not ARQUIVO_CSV.exists():
-        raise FileNotFoundError(f"Arquivo nao encontrado: {ARQUIVO_CSV}")
-
-    total_linhas = carregar_servicos_executados_csv(
+    print(f"Destino: {get_db_target_label()}")
+    resultado = carregar_servicos_executados_csv(
         ARQUIVO_CSV,
         substituir_tabela=args.replace_table,
         substituir_periodos_csv=args.replace_periods,
     )
-    print("Importacao concluida com sucesso.")
-    print(f"Total de linhas importadas: {total_linhas}")
+    print(resultado.resumo())
+    if resultado.alerta():
+        print(f"Atencao: {resultado.alerta()}")
     return 0
 
 

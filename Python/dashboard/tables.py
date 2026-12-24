@@ -5,7 +5,12 @@ from dashboard.styles import tema_claro_ativo
 
 
 def _estilizar_dataframe(df: pd.DataFrame):
-    if df.empty or not tema_claro_ativo():
+    # Acima do limite de células do pandas o Styler gera erro em vez da tabela.
+    if (
+        df.empty
+        or df.size > pd.get_option("styler.render.max_elements")
+        or not tema_claro_ativo()
+    ):
         return df
 
     return (
@@ -49,7 +54,7 @@ def render_tabela_resumo(df_resumo: pd.DataFrame) -> None:
 
 def render_tabela_evolucao(df_evolucao: pd.DataFrame) -> None:
     with st.container(border=True):
-        st.subheader("Evolucao Mensal")
+        st.subheader("Evolução Mensal")
         df_view = df_evolucao.sort_values(["mes", "equipamento"])
         st.dataframe(
             _estilizar_dataframe(df_view),
@@ -68,26 +73,6 @@ def render_tabela_detalhe(df_filtrado: pd.DataFrame) -> None:
                     df_view[coluna],
                     errors="coerce",
                 ).dt.strftime("%Y-%m-%d")
-        df_view = df_view.sort_values("data_ref", ascending=False)
-        st.dataframe(
-            _estilizar_dataframe(df_view),
-            width="stretch",
-            hide_index=True,
-        )
-
-
-def render_servicos_executados(filtrados: pd.DataFrame) -> None:
-    with st.container(border=True):
-        st.subheader("Serviços Executados - Teste")
-
-        df_view = filtrados.copy()
-        for coluna in ["data_ref", "data_competencia"]:
-            if coluna in df_view.columns:
-                df_view[coluna] = pd.to_datetime(
-                    df_view[coluna],
-                    errors="coerce",
-                ).dt.strftime("%Y-%m-%d")
-
         df_view = df_view.sort_values("data_ref", ascending=False)
         st.dataframe(
             _estilizar_dataframe(df_view),

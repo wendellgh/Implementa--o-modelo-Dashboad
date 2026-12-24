@@ -1,353 +1,133 @@
-1# 📊 Dashboard de Serviços Executados (Streamlit + PostgreSQL)
+# Dashboard de Manutenção das Filiais
 
-Projeto de dashboard em **Streamlit** para análise de serviços executados, com dados armazenados em **PostgreSQL** (via Docker).
+Aplicação em Streamlit que acompanha a manutenção dos equipamentos por contrato, operadora e filial. Os dados ficam em PostgreSQL, local ou no Neon, e parte deles vem do Oracle.
 
----
+- Funcionamento interno: `DOCUMENTACAO_TECNICA.md`
+- Cópia de dados entre o banco local e o Neon: `DOCUMENTACAO_MIGRACAO_NEON.md`
 
-## 📘 Documentação técnica detalhada
+## Como rodar sem Docker
 
-Para entender arquitetura, fluxo de dados e responsabilidades de cada módulo, consulte `DOCUMENTACAO_TECNICA.md`.
-
----
-
-## ✅ O que este projeto faz
-
-- Lê dados da tabela `servicos_executados` no PostgreSQL.
-- Exibe métricas e gráficos interativos (Plotly).
-- Permite filtros por período, contrato, equipamento, serviço e operadora.
-- Permite exportar os dados filtrados para CSV.
-
----
-
-## 🧱 Estrutura do projeto
-
-```bash
-.
-├── Docker/
-│   ├── Dockerfile
-│   └── docker-compose.yml
-├── Python/
-│   ├── app.py
-│   └── requirements.txt
-├── historico_serv_exec_7700.csv
-└── README
-```
-
----
-
-## 🔧 Pré-requisitos
-
-Antes de começar, instale:
-
-- [Docker](https://docs.docker.com/get-docker/)
-- [Docker Compose](https://docs.docker.com/compose/)
-- [Python 3.10+](https://www.python.org/downloads/)
-- `pip`
-
----
-
-## 🐳 Subindo a aplicação com Docker
-
-A partir da raiz do projeto, execute:
-
-```bash
-docker compose -f Docker/docker-compose.yml up -d --build
-```
-
-Depois que a imagem já tiver sido criada, também pode usar:
-
-```bash
-docker compose -f Docker/docker-compose.yml up -d
-```
-
-Para verificar se os containers subiram:
-
-```bash
-docker compose -f Docker/docker-compose.yml ps
-```
-
-Para derrubar os containers:
-
-```bash
-docker compose -f Docker/docker-compose.yml down
-```
-
-> Se quiser remover também o volume do banco (dados persistidos):
->
-> ```bash
-> docker compose -f Docker/docker-compose.yml down -v
-> ```
-
-Após subir os containers, acesse:
-
-- Streamlit: `http://localhost:8501`
-- pgAdmin: `http://localhost:8080`
-
-### Credenciais padrão dos serviços
-
-**PostgreSQL**
-- Host: `localhost`
-- Porta: `5432`
-- Database: `app_db`
-- Usuário: `app_user`
-- Senha: `app123`
-
-**pgAdmin**
-- URL: `http://localhost:8080`
-- Email: `admin@admin.com`
-- Senha: `admin123`
-
----
-
-## 🗄️ Criando a tabela e importando os dados
-
-Depois de subir o PostgreSQL, crie a tabela e importe o CSV.
-
-> Com um volume novo, o Docker Compose também carrega `app_db_utf8.sql` automaticamente na primeira inicialização do PostgreSQL. Se você já tinha volume criado, o banco existente é preservado.
-
-### 1) Entrar no Postgres (container)
-
-```bash
-docker exec -it postgres_app psql -U app_user -d app_db
-```
-
-### 2) Criar a tabela
-
-```sql
-CREATE TABLE IF NOT EXISTS servicos_executados (
-  "DATA" TEXT,
-  "ID_CONTRATO" TEXT,
-  "CONTRATO" TEXT,
-  "ID_EQUIPAMENTO" TEXT,
-  "EQUIPAMENTO" TEXT,
-  "ID_OPERADORA" TEXT,
-  "OPERADORA" TEXT,
-  "ID_SERVICO_EXECUTADO" TEXT,
-  "SERVIC_EXECUTADO" TEXT,
-  "QTD_SERVICO" TEXT
-);
-```
-
-### 3) Importar CSV (sem entrar no container)
-
-> O arquivo `historico_serv_exec_7700.csv` está na raiz do projeto e usa separador `;` e encoding `LATIN1`.
-
-```bash
-docker exec -i postgres_app psql -U app_user -d app_db -c "\
-COPY servicos_executados (\
-  \"DATA\",\
-  \"ID_CONTRATO\",\
-  \"CONTRATO\",\
-  \"ID_EQUIPAMENTO\",\
-  \"EQUIPAMENTO\",\
-  \"ID_OPERADORA\",\
-  \"OPERADORA\",\
-  \"ID_SERVICO_EXECUTADO\",\
-  \"SERVIC_EXECUTADO\",\
-  \"QTD_SERVICO\"\
-) FROM STDIN WITH (FORMAT csv, HEADER true, DELIMITER ';', ENCODING 'LATIN1');\
-" < historico_serv_exec_7700.csv
-```
-
-### 4) Validar se os dados entraram
-
-```bash
-docker exec -it postgres_app psql -U app_user -d app_db -c "SELECT COUNT(*) FROM servicos_executados;"
-```
-
-### Carga complementar com Oracle e CSV antigo
-
-A tabela `servicos_executados` pode ser alimentada tanto pelo Oracle quanto pelo CSV antigo `Importacoes/bsa_serv_exce.csv`. Os dois caminhos passam pela mesma normalização de colunas antes da carga, então podem conviver na mesma tabela.
-
-Na tela **Dados da Manutenção - Oracle**, use **Modo de carga no banco**:
-
-- `Acrescentar somente ausentes`: compara o CSV com o banco e insere apenas registros que ainda não existem. Use para adicionar, por exemplo, Maio quando o banco já tem dados até Abril.
-- `Substituir periodos do CSV`: apaga apenas os períodos presentes no CSV gerado e insere esses períodos novamente.
-- `Substituir toda a tabela servicos_executados`: limpa tudo antes da carga.
-
-Na seção **Importar CSV externo**, use **Carregar CSV externo no banco** para enviar um CSV pelo navegador ou carregar o arquivo padrão `Importacoes/bsa_serv_exce.csv`. Esse botão usa o mesmo modo de carga selecionado acima.
-
-Na seção **Teste: importar Basehistorica.csv**, use **Carregar Basehistorica.csv de teste no banco** para enviar um arquivo pelo navegador ou carregar o padrão `Importacoes/Basehistorica.csv`. Essa carga possui modo próprio para acrescentar somente ausentes, substituir períodos ou substituir toda a tabela `base_historica_manutencao`.
-
-Use o CSV antigo para complementar dados que não existam no banco:
-
-```powershell
-python Importacoes\importa_servicos_executados.py
-```
-
-Esse comando compara o CSV com o banco e insere somente as linhas ausentes.
-
-Para deixar essa intenção explícita, use o parâmetro em português:
-
-```powershell
-python Importacoes\importa_servicos_executados.py --adicionar-dados
-```
-
-O parâmetro antigo `--append` continua funcionando como apelido.
-
-Para substituir somente os meses presentes no CSV:
-
-```powershell
-python Importacoes\importa_servicos_executados.py --replace-periods
-```
-
-Para limpar toda a tabela e recarregar somente pelo CSV:
-
-```powershell
-python Importacoes\importa_servicos_executados.py --replace-table
-```
-
-Para enviar do Postgres local para o Neon sem apagar o que já está no Neon:
-
-```powershell
-python scripts\append_missing_local_to_neon.py --adicionar-dados
-```
-
-Para substituir tudo no Neon pelos dados locais:
-
-```powershell
-python scripts\migrate_local_to_neon.py --executar --substituir-tabelas-neon
-```
-
----
-
-## 🐍 Rodando o Streamlit sem Docker
-
-Se você subiu a aplicação com Docker Compose, esta etapa não é necessária.
-
-Na raiz do projeto:
-
-### 1) Criar e ativar ambiente virtual
-
-**Linux/macOS**
-
-```bash
-py -m venv .venv
-source .venv/Scripts/activate
-```
-
-**Windows (PowerShell)**
+Requer Python 3.11 ou mais novo. Os comandos são para o PowerShell, na raiz do projeto.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-```
-x'
-### 2) Instalar dependências
-
-```bash
 pip install -r Python/requirements.txt
-```
-
-### 3) Iniciar aplicação
-
-```bash
+Copy-Item .env.example .env
 streamlit run Python/app.py
 ```
 
-Acesse no navegador:
+Preencha o `.env` antes de iniciar (veja [Configuração](#configuração)). O endereço é <http://localhost:8501>.
 
-- `http://localhost:8501`
+## Como rodar com Docker
 
----
-
-## 🩺 Troubleshooting rápido
-
-### Erro de conexão com banco
-
-- Verifique se o container está rodando:
-  ```bash
-  docker compose -f Docker/docker-compose.yml ps
-  ```
-- Confira se a porta `5432` está livre.
-- Confirme credenciais no `Python/app.py`.
-
-### Tabela não encontrada (`servicos_executados`)
-
-- Execute novamente os passos de criação da tabela e importação do CSV.
-
-### Streamlit não abre
-
-- Confirme instalação das dependências (`pip install -r Python/requirements.txt`).
-- Teste rodar com porta explícita:
-  ```bash
-  streamlit run Python/app.py --server.port 8501
-  ```
-
----
-
-## 🛑 Comandos úteis de manutenção
-
-Ver logs do PostgreSQL:
-
-```bash
-docker logs -f postgres_app
-```
-
-Reiniciar containers:
-
-```bash
-docker compose -f Docker/docker-compose.yml restart
-```
-
-Parar Streamlit (terminal em execução):
-
-```bash
-Ctrl + C
-```
-## Matar a porta
-netstat -ano | findstr :8501
-taskkill /PID 7652 /F
----
-
-## 🚀 Próximos passos (opcional)
-
-- Mover credenciais para variáveis de ambiente (`.env`).
-- Criar script SQL de carga (`init.sql`) para automatizar setup.
-- Adicionar `Makefile` com comandos (`make up`, `make run`, `make load-data`).
-
----
-
-Feito com Streamlit + PostgreSQL + Plotly ❤️
-
-admin / admin123: perfil administrador
-usuario / usuario123: perfil comum
-
-
-## Fechar portas no Win:
-
-tasklist /FI "PID eq 9684"
-taskkill /PID 9684 /F
-netstat -ano | findstr :8501
-
-
-
-### Na raiz do projeto, rode no PowerShell:
+```powershell
 docker compose -f Docker/docker-compose.yml up -d --build
+```
 
-### Isso reconstrói a imagem da aplicação e inicia os serviços. Para conferir:
-docker compose -f Docker/docker-compose.yml ps
+| Serviço | Endereço |
+|---|---|
+| Dashboard | <http://localhost:8503> |
+| pgAdmin | <http://localhost:8080> |
+| PostgreSQL | `localhost:5432` |
 
-### Se quiser reconstruir a imagem sem usar o cache:
-docker compose -f Docker/docker-compose.yml build --no-cache app
-docker compose -f Docker/docker-compose.yml up -d app
+As credenciais do PostgreSQL e do pgAdmin estão em `Docker/docker-compose.yml`. Os dois só aceitam conexões deste computador. Dentro do Docker, o dashboard usa o PostgreSQL do próprio Compose, qualquer que seja o `DB_TARGET` do `.env`.
 
-O banco mantém os dados no volume postgres_data. Evite down -v se não quiser apagá-los.
+Com um volume novo, o PostgreSQL cria as tabelas a partir de `app_db_utf8.sql`. Um volume que já existe é preservado.
 
-Claro! O erro aconteceu porque a conexão estava tentando usar o driver psycopg, mas o projeto declara psycopg2-binary.
+```powershell
+docker compose -f Docker/docker-compose.yml ps         # situação dos containers
+docker compose -f Docker/docker-compose.yml logs app   # mensagens do dashboard
+docker compose -f Docker/docker-compose.yml down       # para tudo e mantém os dados
+```
 
-O que fiz
-Ajustei database.py para indicar explicitamente o uso do driver psycopg2.
-Configurei esse módulo para carregar as variáveis do .env.
-Confirmei que o ambiente virtual tem psycopg2 instalado e reiniciei o Streamlit.
-Para prevenir se acontecer de novo
-1. Use sempre o Python do ambiente virtual do projeto — não o python ou pip genérico.
-2. Para instalar as dependências declaradas em requirements.txt, execute na pasta raiz do projeto:
-  & ".virtual_315\Scripts\python.exe" -m pip install -r "Python\requirements.txt"
+Acrescentar `-v` ao `down` apaga também o banco.
 
-3. Para confirmar que o driver está disponível:
-  & ".virtual_315\Scripts\python.exe" -c "import psycopg2; print('psycopg2 OK')"
-Se mudar o ambiente Python ou recriar o ambiente virtual, repita a instalação das dependências.
-Observação: a verificação confirmou que a aplicação escolhe o driver correto; não confirmei uma consulta real ao banco. Como o .env contém credenciais, não o compartilhe nem o publique. Se as credenciais forem reais e foram expostas, troque-as.
+## Configuração
 
-9
+O `.env` da raiz vale para o dashboard e para os scripts. O `Python/.env`, se existir, só completa o que faltar no primeiro. Nenhum dos dois vai para o Git.
+
+| Variável | Para que serve |
+|---|---|
+| `DB_TARGET` | `local` ou `neon`: em qual banco o dashboard lê e grava |
+| `LOCAL_DATABASE_URL` | Endereço do PostgreSQL deste computador |
+| `NEON_DATABASE_URL`, `DATABASE_URL` | Endereço do Neon |
+| `DASHBOARD_AUTH_SECRET` | Assina o login. Sem ela, todos precisam entrar de novo quando o app reinicia |
+| `DASHBOARD_SENHA_HASH_<USUARIO>` | Senha de cada usuário |
+| `ORACLE_*` | Conexão com o Oracle |
+
+A barra lateral mostra o banco em uso: **Banco local**, **Neon ativo** ou **Banco remoto**. Confira antes de gravar.
+
+### Senhas
+
+```powershell
+python scripts/gerar_senha.py admin
+```
+
+O comando pede a senha e devolve a linha para colar no `.env`. Reinicie o dashboard em seguida. Quem estava conectado com a senha antiga precisa entrar de novo.
+
+Os usuários e os perfis ficam em `Python/dashboard/config.py`.
+
+## Carga de dados
+
+Na página **Dados da Manutenção - Oracle**, disponível para administradores, há três cargas. Cada uma grava tudo ou não muda nada.
+
+| Carga | Tabela | Modo recomendado |
+|---|---|---|
+| Consultar Oracle | `servicos_executados` | Substituir os meses do arquivo |
+| Importar CSV externo | `servicos_executados` | Acrescentar somente o que falta |
+| Importar base histórica | `base_historica_manutencao` | Atualizar com o arquivo, para corrigir; Acrescentar, para meses novos |
+
+- **Acrescentar somente o que falta** nunca altera o que já está no banco. Se uma quantidade mudou na origem, a tela avisa.
+- **Substituir os meses do arquivo** troca apenas os dados da mesma origem: a carga do Oracle não mexe nos do CSV externo, nem o contrário.
+- **Atualizar com o arquivo** corrige o que mudou e mantém o que só existe no banco, como os lançamentos da página Entrada de Dados.
+- **Substituir a tabela inteira** apaga todos os meses e pede confirmação.
+
+As mesmas cargas pela linha de comando:
+
+```powershell
+python Python/Oracle/servicos_executados_pipeline.py --load-db
+python Importacoes/importa_servicos_executados.py
+python Importacoes/importacao_historico_manutencao.py --adicionar-dados
+```
+
+Use `--help` para ver os outros modos.
+
+### Remover cargas repetidas da base histórica
+
+Cargas antigas gravaram o mesmo mês mais de uma vez e aumentaram os totais. Para ver o antes e depois, sem alterar nada:
+
+```powershell
+python scripts/limpar_base_historica.py
+```
+
+Com `--executar`, o script grava a limpeza, guarda uma cópia da tabela e mostra o comando que desfaz tudo.
+
+## Testes
+
+```powershell
+cd Python
+python -m unittest
+```
+
+Os testes que gravam no PostgreSQL só rodam com `TEST_DATABASE_URL`. Eles criam bancos temporários nesse servidor e os apagam no fim, sem tocar nos existentes:
+
+```powershell
+$env:TEST_DATABASE_URL = "postgresql+psycopg2://app_user:app123@localhost:5432/postgres"
+python -m unittest
+```
+
+## Problemas comuns
+
+**Erro de conexão com o banco.** Veja se o container está ativo (`docker compose -f Docker/docker-compose.yml ps`) e se `DB_TARGET` aponta para o banco certo.
+
+**"O arquivo saida_oracle_destboad.csv está danificado".** Faça uma consulta ao Oracle sem o filtro de data para gerar o arquivo de novo.
+
+**"DB_TARGET=neon, mas nenhum endereço do Neon foi configurado".** `NEON_DATABASE_URL` está vazia ou aponta para `localhost`.
+
+**Porta 8501 ocupada.** Rode em outra com `streamlit run Python/app.py --server.port 8502` ou descubra quem a está usando:
+
+```powershell
+Get-NetTCPConnection -LocalPort 8501 -State Listen | Select-Object OwningProcess
+Stop-Process -Id <numero>
+```

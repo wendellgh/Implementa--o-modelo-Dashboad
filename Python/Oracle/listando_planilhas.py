@@ -1,27 +1,12 @@
 """Lista as tabelas do usuario conectado ao Oracle."""
 
-import os
 import sys
 from pathlib import Path
-
-from dotenv import load_dotenv
 
 # Permite executar este arquivo diretamente a partir de qualquer pasta.
 PYTHON_DIR = Path(__file__).resolve().parents[1]
 if str(PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PYTHON_DIR))
-
-# O .env do projeto usa o caminho do container Linux. Ao executar no Windows,
-# aproveita o Instant Client local ja utilizado pelos outros testes do projeto.
-load_dotenv()
-WINDOWS_ORACLE_CLIENT = Path(r"C:\oracle\instantclient_19_32")
-client_configurado = os.getenv("ORACLE_CLIENT_LIB_DIR")
-if (
-    os.name == "nt"
-    and WINDOWS_ORACLE_CLIENT.exists()
-    and (not client_configurado or not Path(client_configurado).exists())
-):
-    os.environ["ORACLE_CLIENT_LIB_DIR"] = str(WINDOWS_ORACLE_CLIENT)
 
 from Oracle.conexao_oracle import get_oracle_connection
 

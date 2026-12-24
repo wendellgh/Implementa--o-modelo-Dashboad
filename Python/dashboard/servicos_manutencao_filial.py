@@ -2,9 +2,8 @@ from collections.abc import Mapping
 
 import pandas as pd
 from sqlalchemy import text
-from sqlalchemy.engine import Connection
 
-from dashboard.database import get_engine
+from dashboard.database import garantir_ddl, get_engine
 
 TABELA_SERVICOS_MANUTENCAO_FILIAL = "servicos_executados_manutencao_filial"
 TABELA_LEGADA_MANUTENCAO_FILIAL = "base_historica_manutencao_filial_teste"
@@ -212,16 +211,11 @@ def formatar_numero_os(id_registro: int) -> str:
     return f"{PREFIXO_NUMERO_OS}{id_registro:0{LARGURA_NUMERO_OS}d}"
 
 
-def _garantir_schema_na_conexao(conn: Connection) -> None:
-    conn.execute(text(CRIAR_TABELA_SQL))
-    for comando in CRIAR_INDICES_SQL:
-        conn.execute(text(comando))
-    conn.execute(text(MIGRAR_TABELA_LEGADA_SQL))
-
-
 def garantir_tabela_servicos_manutencao_filial() -> None:
-    with get_engine().begin() as conn:
-        _garantir_schema_na_conexao(conn)
+    garantir_ddl(
+        TABELA_SERVICOS_MANUTENCAO_FILIAL,
+        ";\n".join([CRIAR_TABELA_SQL, *CRIAR_INDICES_SQL, MIGRAR_TABELA_LEGADA_SQL]),
+    )
 
 
 def carregar_servicos_manutencao_filial() -> pd.DataFrame:
@@ -230,8 +224,8 @@ def carregar_servicos_manutencao_filial() -> pd.DataFrame:
 
 
 def salvar_servico_manutencao_filial(dados: Mapping[str, object]) -> int:
+    garantir_tabela_servicos_manutencao_filial()
     with get_engine().begin() as conn:
-        _garantir_schema_na_conexao(conn)
         novo_id = conn.execute(text(INSERIR_SERVICO_SQL), dict(dados)).scalar_one()
 
     return int(novo_id)

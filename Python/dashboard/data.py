@@ -1,25 +1,32 @@
-import unicodedata
-from pathlib import Path
-
 import pandas as pd
 import streamlit as st
-from sqlalchemy import text
+from Oracle.arquivo_destboad import CSV_DESTBOAD_BRUTO, ler_csv_destboad
 
-from dashboard.config import BASE_QUERY, BASE_QUERY_2
-from dashboard.database import get_engine
+from dashboard.config import (
+    BASE_QUERY,
+    BASE_QUERY_2,
+    STATUS_ENCERRADO,
+    STATUS_ORCAMENTO,
+)
+from dashboard.database import garantir_ddl, get_engine
 from dashboard.pracas import enriquecer_dataframe_contratos, enriquecer_dataframe_pracas
+from dashboard.servicos_executados_schema import (
+    GARANTIR_TABELA_SERVICOS_SQL,
+    converter_datas_servicos,
+)
 from dashboard.servicos_manutencao_filial import carregar_servicos_manutencao_filial
 from dashboard.utils_otimizacoes import (
     calcular_percentual_seguro,
     normalizar_coluna_texto,
-    normalizar_multiplas_colunas,
+    normalizar_texto_busca,
     serie_meses_formatada,
 )
 
 ANO_MINIMO_COMPETENCIA = 1900
-DEFAULT_DESTBOAD_CSV = (
-    Path(__file__).resolve().parents[1] / "Oracle" / "saida_oracle_destboad.csv"
-)
+# Cargas feitas fora desta tela (linha de comando, outra instancia) aparecem no
+# maximo depois deste intervalo.
+VALIDADE_CACHE_BANCO = "30m"
+PERIODOS_OS_EM_CACHE = 12
 MOTIVO_ORCAMENTO_SEM_ITEM_BASE = "Orçamento sem item-base"
 MOTIVO_PENDENCIA_ITEMIZACAO = "Pendência de itemização"
 
@@ -37,6 +44,7 @@ COLUNAS_LINHAS_OS_PERIODO = [
     "aba_item_numero",
     "servico_executado",
     "descricao_servico",
+    "qtd_servico",
     "data_competencia",
     "id_contrato",
     "contrato",
@@ -44,6 +52,18 @@ COLUNAS_LINHAS_OS_PERIODO = [
     "operadora",
     "nome_praca",
     "coordenacao",
+]
+
+COLUNAS_OCORRENCIAS_OS = [
+    "data_ref",
+    "data_competencia",
+    "contrato",
+    "operadora",
+    "equipamento",
+    "praca",
+    "nome_praca",
+    "coordenacao",
+    "status",
 ]
 
 COLUNAS_OS_FORA_CRITERIO = [
@@ -69,6 +89,22 @@ COLUNAS_OS_FORA_CRITERIO = [
     "nome_praca",
     "coordenacao",
 ]
+COLUNAS_TABELA_SERVICOS = {
+    "DATA": "data_ref",
+    "DATA_COMPETENCIA": "data_competencia",
+    "ID_CONTRATO": "id_contrato",
+    "CONTRATO": "contrato",
+    "ID_EQUIPAMENTO": "id_equipamento",
+    "EQUIPAMENTO": "equipamento",
+    "ID_OPERADORA": "id_operadora",
+    "OPERADORA": "operadora",
+    "ID_SERVICO_EXECUTADO": "id_servico_executado",
+    "SERVIC_EXECUTADO": "servico_executado",
+    "QTD_SERVICO": "qtd_servico",
+    "PRACA": "praca",
+    "NOME_PRACA": "nome_praca",
+    "COORDENACAO": "coordenacao",
+}
 COLUNAS_DETALHE_SERVICOS = [
     "id",
     "numero_os",
@@ -99,33 +135,6 @@ COLUNAS_TEXTO_SERVICOS = [
     "tecnico_responsavel",
     "origem",
 ]
-GARANTIR_COLUNAS_SERVICOS_EXECUTADOS_SQL = """
-ALTER TABLE public.servicos_executados
-    ADD COLUMN IF NOT EXISTS "DATA_COMPETENCIA" date;
-
-ALTER TABLE public.servicos_executados
-    ADD COLUMN IF NOT EXISTS "PRACA" text;
-
-ALTER TABLE public.servicos_executados
-    ADD COLUMN IF NOT EXISTS "NOME_PRACA" text;
-
-ALTER TABLE public.servicos_executados
-    ADD COLUMN IF NOT EXISTS "COORDENACAO" text;
-"""
-
-def _converter_data_servicos(valores: pd.Series) -> pd.Series:
-    texto = valores.fillna("").astype(str).str.strip()
-    datas = pd.to_datetime(texto, format="%d/%m/%Y", errors="coerce")
-
-    pendentes = datas.isna() & texto.ne("")
-    if pendentes.any():
-        datas.loc[pendentes] = pd.to_datetime(
-            texto.loc[pendentes],
-            dayfirst=True,
-            errors="coerce",
-        )
-
-    return datas
 
 
 def _adicionar_colunas_competencia(
@@ -173,19 +182,17 @@ def _aplicar_nomes_canonicos_por_id(
     if df.empty or coluna_id not in df.columns or coluna_nome not in df.columns:
         return df
 
-    ids_preenchidos = df[coluna_id].fillna("").astype(str).str.strip().ne("")
-    if not ids_preenchidos.any():
-        return df
-
-    nomes_por_id = {}
-    for id_cadastro, grupo in df.loc[ids_preenchidos].groupby(coluna_id):
-        opcoes = [
-            nome
-            for nome in grupo[coluna_nome].fillna("").astype(str).str.strip().unique()
-            if nome
-        ]
-        if opcoes:
-            nomes_por_id[id_cadastro] = max(opcoes, key=_pontuar_nome_cadastral)
+    cadastros = pd.DataFrame(
+        {
+            "id": normalizar_coluna_texto(df[coluna_id]),
+            "nome": normalizar_coluna_texto(df[coluna_nome]),
+        }
+    ).drop_duplicates()
+    cadastros = cadastros[cadastros["id"].ne("") & cadastros["nome"].ne("")]
+    nomes_por_id = {
+        id_cadastro: max(nomes, key=_pontuar_nome_cadastral)
+        for id_cadastro, nomes in cadastros.groupby("id")["nome"]
+    }
 
     if nomes_por_id:
         df[coluna_nome] = df[coluna_id].map(nomes_por_id).fillna(df[coluna_nome])
@@ -233,14 +240,8 @@ def _obter_serie_competencia(df: pd.DataFrame) -> pd.Series:
     return datas.dt.to_period("M").dt.to_timestamp()
 
 
-def _garantir_colunas_servicos_executados() -> None:
-    with get_engine().begin() as conn:
-        conn.execute(text(GARANTIR_COLUNAS_SERVICOS_EXECUTADOS_SQL))
-
-
-@st.cache_data
+@st.cache_data(ttl=VALIDADE_CACHE_BANCO, show_spinner="Carregando base histórica...")
 def carregar_base() -> pd.DataFrame:
-
     df = pd.read_sql(BASE_QUERY, get_engine())
 
     if df.empty:
@@ -288,12 +289,12 @@ def _preparar_dados_servicos(
     ]
     if colunas_ausentes:
         raise KeyError(
-            "Colunas ausentes na fonte de servicos executados: "
+            "Colunas ausentes na fonte de serviços executados: "
             f"{', '.join(colunas_ausentes)}. "
             f"Colunas retornadas: {', '.join(dados_servicos.columns)}"
         )
 
-    dados_servicos["data_ref"] = _converter_data_servicos(dados_servicos["data_ref"])
+    dados_servicos["data_ref"] = converter_datas_servicos(dados_servicos["data_ref"])
     dados_servicos = _adicionar_colunas_competencia(dados_servicos)
     dados_servicos["qtd_servico"] = pd.to_numeric(
         dados_servicos["qtd_servico"],
@@ -330,14 +331,14 @@ def _preparar_dados_servicos(
     return _preencher_pracas_por_contrato(dados_servicos)
 
 
-@st.cache_data
+@st.cache_data(ttl=VALIDADE_CACHE_BANCO, show_spinner="Carregando serviços executados...")
 def carregar_servicos_executados_oracle() -> pd.DataFrame:
-    _garantir_colunas_servicos_executados()
+    garantir_ddl("servicos_executados", GARANTIR_TABELA_SERVICOS_SQL)
     dados_servicos = pd.read_sql(BASE_QUERY_2, get_engine())
     return _preparar_dados_servicos(dados_servicos, origem="Oracle")
 
 
-@st.cache_data
+@st.cache_data(ttl=VALIDADE_CACHE_BANCO, show_spinner=False)
 def carregar_servicos_executados_manutencao_filial() -> pd.DataFrame:
     dados_servicos = carregar_servicos_manutencao_filial()
     return _preparar_dados_servicos(
@@ -355,7 +356,7 @@ def _combinar_fontes_servicos(*fontes: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame()
 
 
-@st.cache_data
+@st.cache_data(ttl=VALIDADE_CACHE_BANCO, show_spinner=False)
 def carregar_base_outra_tabela() -> pd.DataFrame:
     fontes = (
         carregar_servicos_executados_oracle(),
@@ -364,130 +365,175 @@ def carregar_base_outra_tabela() -> pd.DataFrame:
     return _combinar_fontes_servicos(*fontes)
 
 
-def _normalizar_texto_comparacao(valor: object) -> str:
-    texto = str(valor or "").strip().upper()
-    return "".join(
-        caractere
-        for caractere in unicodedata.normalize("NFKD", texto)
-        if not unicodedata.combining(caractere)
+@st.cache_data(max_entries=1, show_spinner="Separando os serviços por status...")
+def _carregar_servicos_por_status_csv(
+    caminho_csv: str,
+    versao_arquivo: int,
+) -> pd.DataFrame:
+    from Oracle.servicos_executados_pipeline import (
+        transformar_destboad_em_servicos_executados,
+    )
+
+    dados = carregar_destboad_bruto(caminho_csv, versao_arquivo)
+    servicos = pd.concat(
+        [
+            transformar_destboad_em_servicos_executados(linhas).assign(status=status)
+            for status, linhas in dados.groupby(dados["STATUS"].str.strip().str.upper())
+        ],
+        ignore_index=True,
+    ).rename(columns=COLUNAS_TABELA_SERVICOS)
+    return _preparar_dados_servicos(servicos, origem="Oracle")
+
+
+def carregar_servicos_com_status() -> pd.DataFrame:
+    """Serviços executados com o status da OS, que a tabela do banco não guarda.
+
+    As linhas do Oracle vêm do CSV bruto. O que só existe no banco (CSV externo e
+    manutenção filial) é serviço já feito e entra como encerrado.
+    """
+    if not CSV_DESTBOAD_BRUTO.is_file():
+        raise FileNotFoundError(f"Arquivo Oracle não encontrado: {CSV_DESTBOAD_BRUTO}")
+
+    do_banco = carregar_base_outra_tabela()
+    veio_do_oracle = do_banco["origem"].eq("Oracle") & do_banco[
+        "id_contrato"
+    ].str.fullmatch(r"\d+")
+    return _combinar_fontes_servicos(
+        _carregar_servicos_por_status_csv(
+            str(CSV_DESTBOAD_BRUTO),
+            CSV_DESTBOAD_BRUTO.stat().st_mtime_ns,
+        ),
+        do_banco[~veio_do_oracle].assign(status=STATUS_ENCERRADO),
     )
 
 
-def _primeiro_texto_preenchido(valores: pd.Series) -> str:
-    for valor in valores.fillna("").astype(str).str.strip():
-        if valor:
-            return valor
-    return ""
+def contar_orcamentos(df_os: pd.DataFrame, filtros: dict[str, object]) -> int:
+    """OS em orçamento nos filtros da tela, qualquer que seja o status escolhido."""
+    from dashboard.filters import aplicar_filtros
 
-
-def _juntar_textos_unicos(valores: pd.Series) -> str:
-    unicos: list[str] = []
-    vistos: set[str] = set()
-    for valor in valores.fillna("").astype(str).str.strip():
-        if valor and valor not in vistos:
-            vistos.add(valor)
-            unicos.append(valor)
-    return " | ".join(unicos)
-
-
-def _juntar_itens_ordenados(valores: pd.Series) -> str:
-    unicos = {
-        valor
-        for valor in valores.fillna("").astype(str).str.strip()
-        if valor
-    }
-
-    def chave_ordenacao(valor: str) -> tuple[int, float | str]:
-        numero = pd.to_numeric(pd.Series([valor]), errors="coerce").iloc[0]
-        if pd.notna(numero):
-            return (0, float(numero))
-        return (1, valor)
-
-    return ", ".join(sorted(unicos, key=chave_ordenacao))
+    return len(aplicar_filtros(df_os, {**filtros, "filtro_status": [STATUS_ORCAMENTO]}))
 
 
 def _carregar_destboad_csv_dataframe(caminho_csv: str) -> pd.DataFrame:
-    from Oracle.repositorio_oracle import carregar_destboad_csv_dataframe
+    return ler_csv_destboad(caminho_csv)
 
-    return carregar_destboad_csv_dataframe(caminho_csv)
+
+@st.cache_resource(max_entries=1, show_spinner="Lendo o arquivo do Oracle...")
+def carregar_destboad_bruto(caminho_csv: str, versao_arquivo: int) -> pd.DataFrame:
+    """CSV bruto compartilhado por todas as páginas e sessões.
+
+    O objeto não é copiado a cada uso: quem chama não pode alterá-lo.
+    ``versao_arquivo`` faz parte da chave do cache e muda quando o arquivo é trocado.
+    """
+    _ = versao_arquivo
+    dados = _carregar_destboad_csv_dataframe(caminho_csv)
+    return dados.set_axis(
+        [str(coluna).strip().upper() for coluna in dados.columns],
+        axis="columns",
+    )
+
+
+def _primeiro_preenchido_por_os(dados: pd.DataFrame, chaves: list[str]) -> pd.DataFrame:
+    """Primeiro valor não vazio de cada coluna de texto, por OS."""
+    colunas = [
+        "cliente",
+        "id_equipamento",
+        "equipamento",
+        "praca",
+        "id_contrato",
+        "contrato",
+        "id_operadora",
+        "operadora",
+        "nome_praca",
+        "coordenacao",
+    ]
+    textos = dados[colunas].where(dados[colunas].ne(""))
+    return textos.groupby([dados[chave] for chave in chaves]).first().fillna("")
+
+
+def _juntar_distintos_por_os(
+    dados: pd.DataFrame,
+    chaves: list[str],
+    coluna: str,
+    separador: str,
+) -> pd.Series:
+    distintos = dados.loc[dados[coluna].ne(""), [*chaves, coluna]].drop_duplicates()
+    return distintos.groupby(chaves, sort=False)[coluna].agg(separador.join)
 
 
 def montar_os_fora_criterio(df_linhas_periodo: pd.DataFrame) -> pd.DataFrame:
     """Retorna uma linha por OS que não possui nenhum ABA_ITEM igual a 1."""
+    vazio = pd.DataFrame(columns=COLUNAS_OS_FORA_CRITERIO)
     if df_linhas_periodo.empty:
-        return pd.DataFrame(columns=COLUNAS_OS_FORA_CRITERIO)
+        return vazio
 
     chaves = ["codigo_cliente", "numero_os"]
-    dados = df_linhas_periodo.copy()
-    dados["aba_item_numero"] = pd.to_numeric(
-        dados["aba_item_numero"],
-        errors="coerce",
-    )
-    tem_item_base = dados.groupby(chaves, dropna=False)["aba_item_numero"].transform(
-        lambda valores: valores.eq(1).any()
-    )
-    dados = dados.loc[~tem_item_base].copy()
+    item = pd.to_numeric(df_linhas_periodo["aba_item_numero"], errors="coerce")
+    tem_item_base = item.eq(1).groupby(
+        [df_linhas_periodo[chave] for chave in chaves]
+    ).transform("any")
+    dados = df_linhas_periodo.loc[~tem_item_base].copy()
     if dados.empty:
-        return pd.DataFrame(columns=COLUNAS_OS_FORA_CRITERIO)
+        return vazio
 
-    linhas: list[dict[str, object]] = []
-    for _, grupo in dados.groupby(chaves, dropna=False, sort=False):
-        status_unicos = [
-            status
-            for status in grupo["status"].fillna("").astype(str).str.strip().unique()
-            if status
-        ]
-        itens_preenchidos = grupo["aba_item"].fillna("").astype(str).str.strip().ne("")
-        somente_orcamento = bool(status_unicos) and all(
-            _normalizar_texto_comparacao(status) == "ORCAMENTO"
-            for status in status_unicos
-        )
-        motivo = (
-            MOTIVO_ORCAMENTO_SEM_ITEM_BASE
-            if somente_orcamento and not itens_preenchidos.any()
-            else MOTIVO_PENDENCIA_ITEMIZACAO
-        )
+    for coluna in COLUNAS_LINHAS_OS_PERIODO:
+        if coluna not in {
+            "data_ref",
+            "data_fechamento",
+            "data_competencia",
+            "aba_item_numero",
+            "qtd_servico",
+        }:
+            dados[coluna] = normalizar_coluna_texto(dados[coluna])
+    dados["aba_item_numero"] = item.loc[dados.index]
 
-        datas_abertura = pd.to_datetime(grupo["data_ref"], errors="coerce")
-        datas_fechamento = pd.to_datetime(
-            grupo["data_fechamento"],
-            errors="coerce",
-        )
-        linhas.append(
+    status = dados["status"].map(normalizar_texto_busca)
+    grupos = pd.DataFrame(
+        {
+            "tem_status": status.ne(""),
+            "outro_status": ~status.isin(["", "ORCAMENTO"]),
+            "tem_item": dados["aba_item"].ne(""),
+        }
+    ).groupby([dados[chave] for chave in chaves]).any()
+    somente_orcamento = (
+        grupos["tem_status"] & ~grupos["outro_status"] & ~grupos["tem_item"]
+    )
+
+    por_os = dados.groupby(chaves)
+    itens_em_ordem = dados.sort_values(
+        ["aba_item_numero", "aba_item"],
+        na_position="last",
+    )
+    resultado = _primeiro_preenchido_por_os(dados, chaves).assign(
+        data_ref=por_os["data_ref"].max(),
+        data_fechamento=por_os["data_fechamento"].max(),
+        status=_juntar_distintos_por_os(dados, chaves, "status", " | "),
+        itens_encontrados=_juntar_distintos_por_os(
+            itens_em_ordem, chaves, "aba_item", ", "
+        ),
+        servicos_executados=_juntar_distintos_por_os(
+            dados, chaves, "servico_executado", " | "
+        ),
+        descricoes_servicos=_juntar_distintos_por_os(
+            dados, chaves, "descricao_servico", " | "
+        ),
+        quantidade_linhas=por_os.size(),
+        motivo_exclusao=somente_orcamento.map(
             {
-                "codigo_cliente": _primeiro_texto_preenchido(
-                    grupo["codigo_cliente"]
-                ),
-                "cliente": _primeiro_texto_preenchido(grupo["cliente"]),
-                "numero_os": _primeiro_texto_preenchido(grupo["numero_os"]),
-                "id_equipamento": _primeiro_texto_preenchido(
-                    grupo["id_equipamento"]
-                ),
-                "equipamento": _primeiro_texto_preenchido(grupo["equipamento"]),
-                "praca": _primeiro_texto_preenchido(grupo["praca"]),
-                "data_ref": datas_abertura.max(),
-                "data_fechamento": datas_fechamento.max(),
-                "status": " | ".join(status_unicos),
-                "itens_encontrados": _juntar_itens_ordenados(grupo["aba_item"]),
-                "servicos_executados": _juntar_textos_unicos(
-                    grupo["servico_executado"]
-                ),
-                "descricoes_servicos": _juntar_textos_unicos(
-                    grupo["descricao_servico"]
-                ),
-                "quantidade_linhas": len(grupo),
-                "motivo_exclusao": motivo,
-                "id_contrato": _primeiro_texto_preenchido(grupo["id_contrato"]),
-                "contrato": _primeiro_texto_preenchido(grupo["contrato"]),
-                "id_operadora": _primeiro_texto_preenchido(grupo["id_operadora"]),
-                "operadora": _primeiro_texto_preenchido(grupo["operadora"]),
-                "nome_praca": _primeiro_texto_preenchido(grupo["nome_praca"]),
-                "coordenacao": _primeiro_texto_preenchido(grupo["coordenacao"]),
+                True: MOTIVO_ORCAMENTO_SEM_ITEM_BASE,
+                False: MOTIVO_PENDENCIA_ITEMIZACAO,
             }
-        )
+        ),
+    )
+    colunas_juntadas = [
+        "status",
+        "itens_encontrados",
+        "servicos_executados",
+        "descricoes_servicos",
+    ]
+    resultado[colunas_juntadas] = resultado[colunas_juntadas].fillna("")
 
-    resultado = pd.DataFrame(linhas)
-    resultado = _adicionar_colunas_competencia(resultado)
+    resultado = _adicionar_colunas_competencia(resultado.reset_index())
     return resultado.reindex(columns=COLUNAS_OS_FORA_CRITERIO).sort_values(
         ["motivo_exclusao", "data_ref", "numero_os"],
         ascending=[False, False, True],
@@ -495,17 +541,25 @@ def montar_os_fora_criterio(df_linhas_periodo: pd.DataFrame) -> pd.DataFrame:
     ).reset_index(drop=True)
 
 
-@st.cache_data(show_spinner="Carregando OS do arquivo local...")
+@st.cache_data(max_entries=PERIODOS_OS_EM_CACHE, show_spinner="Carregando OS do período...")
 def _carregar_linhas_os_no_periodo_csv(
     caminho_csv: str,
     versao_arquivo: int,
     data_inicio: object,
     data_fim: object,
 ) -> pd.DataFrame:
-    # Faz parte da chave do cache e muda quando o arquivo é substituído.
-    _ = versao_arquivo
-    dados = _carregar_destboad_csv_dataframe(caminho_csv)
-    dados.columns = [str(coluna).strip().upper() for coluna in dados.columns]
+    return _montar_linhas_os_no_periodo(
+        carregar_destboad_bruto(caminho_csv, versao_arquivo),
+        data_inicio,
+        data_fim,
+    )
+
+
+def _montar_linhas_os_no_periodo(
+    dados: pd.DataFrame,
+    data_inicio: object,
+    data_fim: object,
+) -> pd.DataFrame:
 
     colunas_obrigatorias = [
         "COD_CLIETE",
@@ -524,7 +578,7 @@ def _carregar_linhas_os_no_periodo_csv(
             f"{', '.join(colunas_ausentes)}"
         )
 
-    datas_abertura = _converter_data_servicos(dados["ABERTURA_OS"])
+    datas_abertura = converter_datas_servicos(dados["ABERTURA_OS"])
     inicio = pd.Timestamp(data_inicio)
     fim = pd.Timestamp(data_fim)
     dados = dados.loc[datas_abertura.between(inicio, fim)].copy()
@@ -540,7 +594,7 @@ def _carregar_linhas_os_no_periodo_csv(
     descricao = texto_coluna("DESCRICAO")
     serie_produto = texto_coluna("SERIE_PRODUTO")
     equipamento = descricao.where(descricao.ne(""), serie_produto)
-    datas_fechamento = _converter_data_servicos(texto_coluna("FECHAMENTO_OS"))
+    datas_fechamento = converter_datas_servicos(texto_coluna("FECHAMENTO_OS"))
     aba_item = texto_coluna("ABA_ITEM")
 
     resultado = pd.DataFrame(
@@ -558,6 +612,10 @@ def _carregar_linhas_os_no_periodo_csv(
             "aba_item_numero": pd.to_numeric(aba_item, errors="coerce"),
             "servico_executado": texto_coluna("SERVICO_EXEC"),
             "descricao_servico": texto_coluna("ABA_DESCSE"),
+            "qtd_servico": pd.to_numeric(
+                texto_coluna("ABA_QUANT").str.replace(",", ".", regex=False),
+                errors="coerce",
+            ).fillna(0),
         }
     )
 
@@ -584,13 +642,12 @@ def _carregar_linhas_os_no_periodo(
     data_inicio: object,
     data_fim: object,
 ) -> pd.DataFrame:
-    caminho = DEFAULT_DESTBOAD_CSV.resolve()
-    if not caminho.is_file():
-        raise FileNotFoundError(f"Arquivo Oracle não encontrado: {caminho}")
+    if not CSV_DESTBOAD_BRUTO.is_file():
+        raise FileNotFoundError(f"Arquivo Oracle não encontrado: {CSV_DESTBOAD_BRUTO}")
 
     return _carregar_linhas_os_no_periodo_csv(
-        str(caminho),
-        caminho.stat().st_mtime_ns,
+        str(CSV_DESTBOAD_BRUTO),
+        CSV_DESTBOAD_BRUTO.stat().st_mtime_ns,
         data_inicio,
         data_fim,
     )
@@ -604,6 +661,47 @@ def carregar_os_no_periodo(
     return linhas.loc[linhas["aba_item_numero"].eq(1)].reset_index(drop=True)
 
 
+@st.cache_data(max_entries=1, show_spinner="Carregando ocorrências de OS...")
+def _carregar_os_e_servicos_csv(
+    caminho_csv: str,
+    versao_arquivo: int,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    linhas = _montar_linhas_os_no_periodo(
+        carregar_destboad_bruto(caminho_csv, versao_arquivo),
+        pd.Timestamp.min,
+        pd.Timestamp.max,
+    )
+    # O Oracle nao informa a frota; as colunas existem so para reaproveitar os
+    # agrupamentos da base historica.
+    ocorrencias = (
+        linhas.loc[linhas["aba_item_numero"].eq(1), COLUNAS_OCORRENCIAS_OS]
+        .reset_index(drop=True)
+        .assign(qtd=1, frota=0, percentual=0.0)
+    )
+    dimensoes = [c for c in COLUNAS_OCORRENCIAS_OS if c != "data_ref"]
+    servicos = (
+        linhas.drop(columns="servico_executado")
+        .rename(columns={"descricao_servico": "servico_executado"})
+        .groupby([*dimensoes, "servico_executado"], as_index=False)["qtd_servico"]
+        .sum()
+    )
+    return ocorrencias, servicos
+
+
+def carregar_os_e_servicos() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """OS e serviços do Oracle, com o status, no mês de abertura.
+
+    A primeira tabela tem uma linha por ABA_ITEM = 1, no formato da base histórica.
+    """
+    if not CSV_DESTBOAD_BRUTO.is_file():
+        raise FileNotFoundError(f"Arquivo Oracle não encontrado: {CSV_DESTBOAD_BRUTO}")
+
+    return _carregar_os_e_servicos_csv(
+        str(CSV_DESTBOAD_BRUTO),
+        CSV_DESTBOAD_BRUTO.stat().st_mtime_ns,
+    )
+
+
 def carregar_os_fora_criterio_no_periodo(
     data_inicio: object,
     data_fim: object,
@@ -612,8 +710,15 @@ def carregar_os_fora_criterio_no_periodo(
     return montar_os_fora_criterio(linhas)
 
 
-carregar_os_no_periodo.clear = _carregar_linhas_os_no_periodo_csv.clear  # type: ignore[attr-defined]
-carregar_os_fora_criterio_no_periodo.clear = _carregar_linhas_os_no_periodo_csv.clear  # type: ignore[attr-defined]
+def _limpar_cache_os() -> None:
+    carregar_destboad_bruto.clear()
+    _carregar_linhas_os_no_periodo_csv.clear()
+    _carregar_os_e_servicos_csv.clear()
+    _carregar_servicos_por_status_csv.clear()
+
+
+carregar_os_no_periodo.clear = _limpar_cache_os  # type: ignore[attr-defined]
+carregar_os_fora_criterio_no_periodo.clear = _limpar_cache_os  # type: ignore[attr-defined]
 
 
 def montar_os_por_cliente(df_filtrado: pd.DataFrame) -> pd.DataFrame:
@@ -642,7 +747,7 @@ def limpar_cache_servicos_executados() -> None:
     carregar_dimensao_pracas_servicos.clear()
 
 
-@st.cache_data
+@st.cache_data(ttl=VALIDADE_CACHE_BANCO, show_spinner=False)
 def carregar_dimensao_pracas_servicos() -> pd.DataFrame:
     dados_servicos = carregar_base_outra_tabela()
     colunas = ["praca", "nome_praca", "coordenacao"]
@@ -762,6 +867,19 @@ def montar_manutencao_por_contrato(df_filtrado: pd.DataFrame) -> pd.DataFrame:
     ].astype(int)
 
     return manutencao_contrato
+
+
+def montar_manutencao_por_praca(df_filtrado: pd.DataFrame) -> pd.DataFrame:
+    if df_filtrado.empty:
+        return pd.DataFrame(columns=["nome_praca", "quantidade_manutencao"])
+
+    return (
+        df_filtrado[df_filtrado["nome_praca"].ne("")]
+        .groupby("nome_praca", as_index=False)
+        .agg(quantidade_manutencao=("qtd", "sum"))
+        .sort_values("quantidade_manutencao", ascending=False)
+        .head(5)
+    )
 
 
 def montar_manutencao_por_operadora(df_filtrado: pd.DataFrame) -> pd.DataFrame:

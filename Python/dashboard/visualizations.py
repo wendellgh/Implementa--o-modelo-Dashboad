@@ -58,6 +58,7 @@ OS_DRILL_NIVEL_KEY = "os_drill_down_nivel"
 OS_DRILL_OPERADORA_KEY = "os_drill_down_operadora"
 OS_DRILL_NIVEL_OPERADORAS = 1
 OS_DRILL_NIVEL_EQUIPAMENTOS = 2
+LIMITE_NOME_EQUIPAMENTO = 45
 
 
 def _tema_claro() -> bool:
@@ -72,7 +73,7 @@ def _cor_grade_tema() -> str:
     return "rgba(31,41,55,0.16)" if _tema_claro() else "rgba(224,224,224,0.18)"
 
 
-def _estilizar_figura(fig):
+def estilizar_figura(fig):
     text_color = _cor_texto_tema()
     fig.update_layout(
         paper_bgcolor="rgba(0,0,0,0)",
@@ -132,7 +133,7 @@ def _formatar_periodo_grafico(inicio: object, fim: object) -> str:
     fim = pd.to_datetime(fim, errors="coerce")
 
     if pd.isna(inicio) or pd.isna(fim):
-        return "periodo nao identificado"
+        return "período não identificado"
     if inicio.to_period("M") == fim.to_period("M"):
         return _formatar_mes_curto(inicio)
     return f"{_formatar_mes_curto(inicio)} a {_formatar_mes_curto(fim)}"
@@ -316,6 +317,30 @@ def _obter_valor_selecionado(evento_plotly: object) -> str | None:
     return None
 
 
+def _selecionar_quantidade(resumo: pd.DataFrame, chave: str, rotulo: str) -> int:
+    """Seletor "Top 10, 20... Todos" exibido acima de um ranking."""
+    total = len(resumo)
+    opcoes = [*range(10, total, 10), total]
+    chave_quantidade = f"{chave}_quantidade"
+    if st.session_state.get(chave_quantidade) not in opcoes:
+        st.session_state[chave_quantidade] = opcoes[0]
+
+    coluna_seletor, _ = st.columns([1.2, 3.8])
+    with coluna_seletor:
+        return st.selectbox(
+            rotulo,
+            options=opcoes,
+            key=chave_quantidade,
+            format_func=lambda quantidade: (
+                f"Todos ({total})" if quantidade == total else f"Top {quantidade}"
+            ),
+        )
+
+
+def _titulo_ranking(titulo: str, exibidos: int, total: int) -> str:
+    return titulo if exibidos == total else f"{titulo} — Top {exibidos}"
+
+
 def _render_grafico_drill_down(
     resumo: pd.DataFrame,
     coluna_categoria: str,
@@ -328,36 +353,18 @@ def _render_grafico_drill_down(
         st.info("Sem dados para os filtros selecionados neste nível.")
         return None
 
-    total_categorias = len(resumo)
-    opcoes_quantidade = list(range(10, total_categorias + 1, 10))
-    if not opcoes_quantidade or opcoes_quantidade[-1] != total_categorias:
-        opcoes_quantidade.append(total_categorias)
-
-    chave_quantidade = f"{chave}_quantidade"
-    quantidade_padrao = min(10, total_categorias)
-    if st.session_state.get(chave_quantidade) not in opcoes_quantidade:
-        st.session_state[chave_quantidade] = quantidade_padrao
-
     rotulos_seletor = {
         DRILL_COL_CONTRATO: "Contratos exibidos",
         DRILL_COL_EQUIPAMENTO: "Equipamentos exibidos",
         DRILL_COL_SERVICO_EXECUTADO: "Serviços executados exibidos",
     }
-    coluna_seletor, _ = st.columns([1.2, 3.8])
-    with coluna_seletor:
-        quantidade_exibida = st.selectbox(
-            rotulos_seletor.get(coluna_categoria, "Itens exibidos"),
-            options=opcoes_quantidade,
-            key=chave_quantidade,
-            format_func=lambda quantidade: (
-                f"Todos ({total_categorias})"
-                if quantidade == total_categorias
-                else f"Top {quantidade}"
-            ),
-        )
-
+    quantidade_exibida = _selecionar_quantidade(
+        resumo,
+        chave,
+        rotulos_seletor.get(coluna_categoria, "Itens exibidos"),
+    )
+    titulo = _titulo_ranking(titulo, quantidade_exibida, len(resumo))
     resumo = resumo.head(quantidade_exibida).copy()
-    titulo = f"{titulo} — Top {quantidade_exibida}"
     categorias = resumo[coluna_categoria].fillna("").astype(str)
     if orientacao == "v" and (
         len(resumo) > 18 or categorias.map(len).max() > 22
@@ -429,7 +436,7 @@ def _render_grafico_drill_down(
 
     _mostrar_rotulos_barras(fig, "%{text:.0f}", font_size=15, uniform_min_size=12)
     fig.update_coloraxes(showscale=False)
-    fig = _estilizar_figura(fig)
+    fig = estilizar_figura(fig)
     quantidade_hover = "%{x:.0f}" if orientacao == "h" else "%{y:.0f}"
     fig.update_traces(
         hovertemplate=(
@@ -613,34 +620,13 @@ def _render_ranking_drill_down_os(
         st.info("Sem OS para os filtros selecionados neste nível.")
         return None
 
-    total_categorias = len(resumo)
-    opcoes_quantidade = list(range(10, total_categorias + 1, 10))
-    if not opcoes_quantidade or opcoes_quantidade[-1] != total_categorias:
-        opcoes_quantidade.append(total_categorias)
-
-    chave_quantidade = f"{chave}_quantidade"
-    quantidade_padrao = min(10, total_categorias)
-    if st.session_state.get(chave_quantidade) not in opcoes_quantidade:
-        st.session_state[chave_quantidade] = quantidade_padrao
-
-    coluna_seletor, _ = st.columns([1.2, 3.8])
-    with coluna_seletor:
-        rotulo_seletor = (
-            "Operadoras exibidas"
-            if coluna_categoria == "operadora"
-            else "Equipamentos exibidos"
-        )
-        quantidade_exibida = st.selectbox(
-            rotulo_seletor,
-            options=opcoes_quantidade,
-            key=chave_quantidade,
-            format_func=lambda quantidade: (
-                f"Todos ({total_categorias})"
-                if quantidade == total_categorias
-                else f"Top {quantidade}"
-            ),
-        )
-
+    quantidade_exibida = _selecionar_quantidade(
+        resumo,
+        chave,
+        "Operadoras exibidas"
+        if coluna_categoria == "operadora"
+        else "Equipamentos exibidos",
+    )
     dados = resumo.head(quantidade_exibida).sort_values(
         ["quantidade_os", coluna_categoria],
         ascending=[True, False],
@@ -659,10 +645,12 @@ def _render_ranking_drill_down_os(
             coluna_categoria: rotulo_categoria,
             "quantidade_os": "Ocorrências de OS",
         },
-        title=f"{titulo} — Top {quantidade_exibida}",
+        title=_titulo_ranking(titulo, quantidade_exibida, len(resumo)),
     )
     fig.update_layout(height=altura, coloraxis_showscale=False)
-    fig.update_xaxes(rangemode="tozero", dtick=10)
+    # De 10 em 10 enquanto couber; com milhares de OS seriam centenas de marcas.
+    maior_barra = int(dados["quantidade_os"].max())
+    fig.update_xaxes(rangemode="tozero", dtick=10 if maior_barra <= 200 else None)
     fig.update_yaxes(
         categoryorder="array",
         categoryarray=dados[coluna_categoria].tolist(),
@@ -681,7 +669,7 @@ def _render_ranking_drill_down_os(
             "Ocorrências de OS=%{x:.0f}<extra></extra>"
         )
     )
-    fig = _estilizar_figura(fig)
+    fig = estilizar_figura(fig)
 
     parametros = {"width": "stretch", "key": chave}
     if permitir_selecao:
@@ -751,7 +739,7 @@ def render_drill_down_os(
 
         st.caption(
             f"Período selecionado: {periodo}. Somente ABA_ITEM = 1; "
-            "todos os status e filtros da tela são considerados. "
+            "os filtros da tela, inclusive o de status, são considerados. "
             "Cada registro representa uma ocorrência, mesmo quando a OS se repete. "
             "Fonte: Python/Oracle/saida_oracle_destboad.csv."
         )
@@ -836,7 +824,7 @@ def _render_manutencao_por_categoria_chart(
     )
     _mostrar_rotulos_barras(fig_manutencao, "%{text:.0f}")
     fig_manutencao.update_layout(showlegend=False)
-    fig_manutencao = _estilizar_figura(fig_manutencao)
+    fig_manutencao = estilizar_figura(fig_manutencao)
     fig_manutencao.update_layout(margin={"b": 85})
     st.plotly_chart(
         fig_manutencao,
@@ -904,7 +892,7 @@ def _render_manutencao_operadora_chart(
     limite_y = max(5, manutencao_operadora["percentual_manutencao_frota"].max() * 1.25)
     fig_operadora.update_yaxes(range=[0, limite_y])
     fig_operadora.update_coloraxes(showscale=False)
-    fig_operadora = _estilizar_figura(fig_operadora)
+    fig_operadora = estilizar_figura(fig_operadora)
     fig_operadora.update_layout(margin={"b": 95}, showlegend=False)
     st.plotly_chart(fig_operadora, width="stretch")
 
@@ -994,7 +982,7 @@ def _render_equipamentos_operadora_chart(
         ),
     )
     altura = max(430, len(ordem_operadoras) * 58 + 180)
-    fig_equipamentos = _estilizar_figura(fig_equipamentos)
+    fig_equipamentos = estilizar_figura(fig_equipamentos)
     fig_equipamentos.update_layout(
         barmode="stack",
         height=altura,
@@ -1031,6 +1019,173 @@ def render_analise_operadora_charts(
         _render_equipamentos_operadora_chart(df_equipamentos_operadora)
 
 
+def _render_ranking_equipamentos_chart(df_resumo: pd.DataFrame) -> None:
+    ranking = df_resumo.sort_values("total_qtd", ascending=True).tail(8)
+    fig_ranking = px.bar(
+        ranking,
+        x="total_qtd",
+        y="equipamento",
+        orientation="h",
+        title="EQUIPAMENTOS COM MAIOR NÚMERO DE MANUTENÇÕES",
+        text="total_qtd",
+        color="total_qtd",
+        color_continuous_scale=ESCALA_RANKING,
+        labels={
+            "total_qtd": "Quantidade em manutenção",
+            "equipamento": "Equipamento",
+        },
+    )
+    _mostrar_rotulos_barras(fig_ranking, "%{text:.0f}")
+    fig_ranking.update_coloraxes(showscale=False)
+    st.plotly_chart(estilizar_figura(fig_ranking), width="stretch")
+
+
+def _render_servicos_por_tipo(
+    df_servicos_resumo: pd.DataFrame | None,
+    servicos_fora_do_periodo: bool,
+) -> None:
+    if df_servicos_resumo is None:
+        st.info("Sem dados de serviços executados por tipo.")
+    else:
+        render_servicos_executados_chart(
+            df_servicos_resumo,
+            usar_container=False,
+        )
+        if servicos_fora_do_periodo:
+            st.caption(
+                "Não há serviços no período selecionado: este gráfico mostra "
+                "todo o histórico."
+            )
+
+
+def _render_manutencao_mensal_chart(
+    df_evolucao_mensal_periodo: pd.DataFrame,
+    titulo: str = "COMPORTAMENTO MENSAL DA MANUTENÇÃO NO PERÍODO FILTRADO",
+    *,
+    com_frota: bool = True,
+) -> None:
+    if df_evolucao_mensal_periodo.empty:
+        st.info("Sem dados mensais para o período selecionado.")
+    else:
+        manutencao_mensal = df_evolucao_mensal_periodo.sort_values("mes").copy()
+        manutencao_mensal["mes_label"] = manutencao_mensal["mes"].apply(
+            _formatar_mes_curto
+        )
+        ordem_meses_periodo = manutencao_mensal["mes_label"].tolist()
+        fig_mensal = px.bar(
+            manutencao_mensal,
+            x="mes_label",
+            y="total_qtd",
+            title=titulo,
+            text="total_qtd",
+            color="total_qtd",
+            color_continuous_scale=ESCALA_RANKING,
+            category_orders={"mes_label": ordem_meses_periodo},
+            labels={
+                "mes_label": "Mês",
+                "total_qtd": "Quantidade em manutenção",
+                "total_frota": "Frota",
+                "percentual_qtd_x_frota": "% da frota",
+            },
+            hover_data={
+                "mes_label": False,
+                "mes": "|%m/%Y",
+                "total_qtd": ":.0f",
+                "total_frota": ":.0f" if com_frota else False,
+                "percentual_qtd_x_frota": ":.2f" if com_frota else False,
+            },
+        )
+        fig_mensal.update_xaxes(
+            type="category",
+            categoryorder="array",
+            categoryarray=ordem_meses_periodo,
+        )
+        _mostrar_rotulos_barras(fig_mensal, "%{text:.0f}")
+        fig_mensal.update_coloraxes(showscale=False)
+        limite_y_mensal = max(5, manutencao_mensal["total_qtd"].max() * 1.18)
+        fig_mensal.update_yaxes(range=[0, limite_y_mensal])
+        st.plotly_chart(estilizar_figura(fig_mensal), width="stretch")
+
+
+def _render_percentual_frota_chart(df_evolucao_mensal: pd.DataFrame) -> None:
+    percentual_frota = df_evolucao_mensal.sort_values("mes").copy()
+    percentual_frota["mes_label"] = percentual_frota["mes"].apply(
+        _formatar_mes_curto
+    )
+    ordem_meses = percentual_frota["mes_label"].tolist()
+    fig_percentual = px.line(
+        percentual_frota,
+        x="mes_label",
+        y="percentual_qtd_x_frota",
+        title=" RESUMO ANUAL - FROTA EM MANUTENÇÃO (%)",
+        text="percentual_qtd_x_frota",
+        markers=True,
+        category_orders={"mes_label": ordem_meses},
+        labels={
+            "mes_label": "Mês",
+            "percentual_qtd_x_frota": "% Equipamentos",
+        },
+        hover_data={
+            "mes_label": False,
+            "mes": "|%m/%Y",
+            "percentual_qtd_x_frota": ":.2f",
+        },
+    )
+    fig_percentual.update_traces(
+        mode="lines+markers+text",
+        line={"color": PALETA["vermelho_tacom"], "width": 3},
+        marker={
+            "color": PALETA["vermelho_tacom"],
+            "size": 8,
+            "symbol": "circle",
+        },
+        texttemplate="%{text:.2f}%",
+        textposition="top center",
+        textfont={"color": _cor_texto_tema(), "size": FONTE_ROTULOS_DADOS},
+        cliponaxis=False,
+        hovertemplate=(
+            "Mês=%{x}<br>% Equipamentos=%{y:.2f}%<extra></extra>"
+        ),
+    )
+    fig_percentual.update_xaxes(
+        type="category",
+        categoryorder="array",
+        categoryarray=ordem_meses,
+    )
+    limite_y = max(
+        6,
+        percentual_frota["percentual_qtd_x_frota"].max() * 1.15,
+    )
+    fig_percentual.update_yaxes(range=[0, limite_y], dtick=2)
+    st.plotly_chart(estilizar_figura(fig_percentual), width="stretch")
+
+
+def _render_equipamentos_contrato_chart(df_equipamentos_contrato: pd.DataFrame) -> None:
+    if df_equipamentos_contrato.empty:
+        st.info("Sem dados de contrato para os filtros selecionados.")
+    else:
+        fig_contrato = px.bar(
+            df_equipamentos_contrato,
+            x="contrato",
+            y="quantidade_equipamentos",
+            title="EQUIPAMENTOS ALOCADOS POR CONTRATO",
+            text="quantidade_equipamentos",
+            color="quantidade_equipamentos",
+            hover_data={"mes": "|%Y-%m", "quantidade_equipamentos": ":.0f"},
+            color_continuous_scale=ESCALA_OPERACIONAL,
+            labels={
+                "contrato": "Contrato",
+                "quantidade_equipamentos": "Equipamentos por Contrato",
+            },
+        )
+        _mostrar_rotulos_barras(fig_contrato, "%{text:.0f}")
+        fig_contrato.update_coloraxes(showscale=False)
+        st.plotly_chart(
+            estilizar_figura(fig_contrato),
+            width="stretch",
+        )
+
+
 def render_dashboard_charts(
     df_resumo: pd.DataFrame,
     df_evolucao_mensal: pd.DataFrame,
@@ -1039,6 +1194,7 @@ def render_dashboard_charts(
     df_equipamentos_contrato: pd.DataFrame,
     df_servicos_resumo: pd.DataFrame | None = None,
     df_manutencao_operadora: pd.DataFrame | None = None,
+    servicos_fora_do_periodo: bool = False,
 ) -> None:
     if df_evolucao_mensal.empty:
         st.info("Sem dados para os filtros selecionados.")
@@ -1047,33 +1203,10 @@ def render_dashboard_charts(
     col_top_1, col_top_2 = st.columns(2)
 
     with col_top_1, st.container(border=True):
-        ranking = df_resumo.sort_values("total_qtd", ascending=True).tail(8)
-        fig_ranking = px.bar(
-            ranking,
-            x="total_qtd",
-            y="equipamento",
-            orientation="h",
-            title="EQUIPAMENTOS COM MAIOR NÚMERO DE MANUTENÇÕES",
-            text="total_qtd",
-            color="total_qtd",
-            color_continuous_scale=ESCALA_RANKING,
-            labels={
-                "total_qtd": "Quantidade em manutenção",
-                "equipamento": "Equipamento",
-            },
-        )
-        _mostrar_rotulos_barras(fig_ranking, "%{text:.0f}")
-        fig_ranking.update_coloraxes(showscale=False)
-        st.plotly_chart(_estilizar_figura(fig_ranking), width="stretch")
+        _render_ranking_equipamentos_chart(df_resumo)
 
     with col_top_2, st.container(border=True):
-        if df_servicos_resumo is None:
-            st.info("Sem dados de serviços executados por tipo.")
-        else:
-            render_servicos_executados_chart(
-                df_servicos_resumo,
-                usar_container=False,
-            )
+        _render_servicos_por_tipo(df_servicos_resumo, servicos_fora_do_periodo)
 
     col_manutencao_1, col_manutencao_2 = st.columns(2)
 
@@ -1090,47 +1223,7 @@ def render_dashboard_charts(
         _render_manutencao_operadora_chart(df_manutencao_operadora)
 
     with st.container(border=True):
-        if df_evolucao_mensal_periodo.empty:
-            st.info("Sem dados mensais para o período selecionado.")
-        else:
-            manutencao_mensal = df_evolucao_mensal_periodo.sort_values("mes").copy()
-            manutencao_mensal["mes_label"] = manutencao_mensal["mes"].apply(
-                _formatar_mes_curto
-            )
-            ordem_meses_periodo = manutencao_mensal["mes_label"].tolist()
-            fig_mensal = px.bar(
-                manutencao_mensal,
-                x="mes_label",
-                y="total_qtd",
-                title="COMPORTAMENTO MENSAL DA MANUTENÇÃO NO PERÍODO FILTRADO",
-                text="total_qtd",
-                color="total_qtd",
-                color_continuous_scale=ESCALA_RANKING,
-                category_orders={"mes_label": ordem_meses_periodo},
-                labels={
-                    "mes_label": "Mês",
-                    "total_qtd": "Quantidade em manutenção",
-                    "total_frota": "Frota",
-                    "percentual_qtd_x_frota": "% da frota",
-                },
-                hover_data={
-                    "mes_label": False,
-                    "mes": "|%m/%Y",
-                    "total_qtd": ":.0f",
-                    "total_frota": ":.0f",
-                    "percentual_qtd_x_frota": ":.2f",
-                },
-            )
-            fig_mensal.update_xaxes(
-                type="category",
-                categoryorder="array",
-                categoryarray=ordem_meses_periodo,
-            )
-            _mostrar_rotulos_barras(fig_mensal, "%{text:.0f}")
-            fig_mensal.update_coloraxes(showscale=False)
-            limite_y_mensal = max(5, manutencao_mensal["total_qtd"].max() * 1.18)
-            fig_mensal.update_yaxes(range=[0, limite_y_mensal])
-            st.plotly_chart(_estilizar_figura(fig_mensal), width="stretch")
+        _render_manutencao_mensal_chart(df_evolucao_mensal_periodo)
 
     st.markdown("<hr>", unsafe_allow_html=True)
     st.markdown(
@@ -1141,81 +1234,70 @@ def render_dashboard_charts(
     col_anual_1, col_anual_2 = st.columns(2)
 
     with col_anual_1, st.container(border=True):
-        percentual_frota = df_evolucao_mensal.sort_values("mes").copy()
-        percentual_frota["mes_label"] = percentual_frota["mes"].apply(
-            _formatar_mes_curto
-        )
-        ordem_meses = percentual_frota["mes_label"].tolist()
-        fig_percentual = px.line(
-            percentual_frota,
-            x="mes_label",
-            y="percentual_qtd_x_frota",
-            title=" RESUMO ANUAL - FROTA EM MANUTENÇÃO (%)",
-            text="percentual_qtd_x_frota",
-            markers=True,
-            category_orders={"mes_label": ordem_meses},
-            labels={
-                "mes_label": "Mês",
-                "percentual_qtd_x_frota": "% Equipamentos",
-            },
-            hover_data={
-                "mes_label": False,
-                "mes": "|%m/%Y",
-                "percentual_qtd_x_frota": ":.2f",
-            },
-        )
-        fig_percentual.update_traces(
-            mode="lines+markers+text",
-            line={"color": PALETA["vermelho_tacom"], "width": 3},
-            marker={
-                "color": PALETA["vermelho_tacom"],
-                "size": 8,
-                "symbol": "circle",
-            },
-            texttemplate="%{text:.2f}%",
-            textposition="top center",
-            textfont={"color": _cor_texto_tema(), "size": FONTE_ROTULOS_DADOS},
-            cliponaxis=False,
-            hovertemplate=(
-                "Mes=%{x}<br>% Equipamentos=%{y:.2f}%<extra></extra>"
-            ),
-        )
-        fig_percentual.update_xaxes(
-            type="category",
-            categoryorder="array",
-            categoryarray=ordem_meses,
-        )
-        limite_y = max(
-            6,
-            percentual_frota["percentual_qtd_x_frota"].max() * 1.15,
-        )
-        fig_percentual.update_yaxes(range=[0, limite_y], dtick=2)
-        st.plotly_chart(_estilizar_figura(fig_percentual), width="stretch")
+        _render_percentual_frota_chart(df_evolucao_mensal)
 
     with col_anual_2, st.container(border=True):
-        if df_equipamentos_contrato.empty:
-            st.info("Sem dados de contrato para os filtros selecionados.")
-        else:
-            fig_contrato = px.bar(
-                df_equipamentos_contrato,
-                x="contrato",
-                y="quantidade_equipamentos",
-                title="EQUIPAMENTOS ALOCADOS POR CONTRATO",
-                text="quantidade_equipamentos",
-                color="quantidade_equipamentos",
-                hover_data={"mes": "|%Y-%m", "quantidade_equipamentos": ":.0f"},
-                color_continuous_scale=ESCALA_OPERACIONAL,
-                labels={
-                    "contrato": "Contrato",
-                    "quantidade_equipamentos": "Equipamentos por Contrato",
-                },
+        _render_equipamentos_contrato_chart(df_equipamentos_contrato)
+
+
+def render_dashboard_2_charts(
+    df_resumo: pd.DataFrame,
+    df_evolucao_mensal: pd.DataFrame,
+    df_evolucao_mensal_periodo: pd.DataFrame,
+    df_manutencao_cliente: pd.DataFrame,
+    df_manutencao_praca: pd.DataFrame,
+    df_servicos_resumo: pd.DataFrame,
+) -> None:
+    """Gráficos do Dashboard com as OS do Oracle no lugar da base histórica."""
+    col_top_1, col_top_2 = st.columns(2)
+    with col_top_1, st.container(border=True):
+        _render_ranking_equipamentos_chart(
+            df_resumo.assign(
+                equipamento=df_resumo["equipamento"].map(_encurtar_equipamento)
             )
-            _mostrar_rotulos_barras(fig_contrato, "%{text:.0f}")
-            fig_contrato.update_coloraxes(showscale=False)
-            st.plotly_chart(
-                _estilizar_figura(fig_contrato),
-                width="stretch",
-            )
+        )
+    with col_top_2, st.container(border=True):
+        render_servicos_executados_chart(df_servicos_resumo, usar_container=False)
+
+    col_manutencao_1, col_manutencao_2 = st.columns(2)
+    with col_manutencao_1, st.container(border=True):
+        _render_manutencao_por_categoria_chart(
+            df_manutencao_cliente,
+            "contrato",
+            "Cliente",
+            "EQUIPAMENTOS EM MANUTENÇÃO POR CLIENTE",
+            "Sem OS por cliente para os filtros selecionados.",
+        )
+    with col_manutencao_2, st.container(border=True):
+        _render_manutencao_por_categoria_chart(
+            df_manutencao_praca,
+            "nome_praca",
+            "Praça",
+            "EQUIPAMENTOS EM MANUTENÇÃO POR PRAÇA",
+            "Sem OS por praça para os filtros selecionados.",
+        )
+
+    with st.container(border=True):
+        _render_manutencao_mensal_chart(df_evolucao_mensal_periodo, com_frota=False)
+
+    st.markdown("<hr>", unsafe_allow_html=True)
+    st.markdown(
+        '<div class="section-title">Gráficos anuais e variáveis</div>',
+        unsafe_allow_html=True,
+    )
+    with st.container(border=True):
+        _render_manutencao_mensal_chart(
+            df_evolucao_mensal,
+            titulo="RESUMO ANUAL - EQUIPAMENTOS EM MANUTENÇÃO",
+            com_frota=False,
+        )
+
+
+def _encurtar_equipamento(nome: str) -> str:
+    nome = " ".join(nome.split()).rstrip(" .")
+    if len(nome) <= LIMITE_NOME_EQUIPAMENTO:
+        return nome
+    return nome[: LIMITE_NOME_EQUIPAMENTO - 1].rstrip() + "…"
 
 
 def render_resumo_chart(df_resumo: pd.DataFrame) -> None:
@@ -1228,14 +1310,14 @@ def render_resumo_chart(df_resumo: pd.DataFrame) -> None:
             df_resumo.sort_values("percentual_recalculado", ascending=False),
             x="equipamento",
             y="percentual_recalculado",
-            title="% QTD x Frota por Equipamento wewedasdasd ",
+            title="% QTD x FROTA POR EQUIPAMENTO",
             text="percentual_recalculado",
             color="percentual_recalculado",
             color_continuous_scale=ESCALA_ALERTA,
         )
         _mostrar_rotulos_barras(fig, "%{text:.2f}%")
         fig.update_coloraxes(showscale=False)
-        st.plotly_chart(_estilizar_figura(fig), width="stretch")
+        st.plotly_chart(estilizar_figura(fig), width="stretch")
 
 
 def render_frota_contrato_chart(df_frota_contrato: pd.DataFrame) -> None:
@@ -1271,7 +1353,7 @@ def render_frota_contrato_chart(df_frota_contrato: pd.DataFrame) -> None:
         )
         _mostrar_rotulos_barras(fig, "%{text:.0f}")
         fig.update_coloraxes(showscale=False)
-        st.plotly_chart(_estilizar_figura(fig), width="stretch")
+        st.plotly_chart(estilizar_figura(fig), width="stretch")
 
 
 def render_servicos_executados_chart(
@@ -1307,7 +1389,7 @@ def render_servicos_executados_chart(
         uniform_min_size=16,
     )
     fig.update_coloraxes(showscale=False)
-    fig = _estilizar_figura(fig)
+    fig = estilizar_figura(fig)
     fig.update_xaxes(tickfont={"size": 14})
     fig.update_yaxes(tickfont={"size": 15})
 

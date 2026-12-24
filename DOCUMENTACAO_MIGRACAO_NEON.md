@@ -44,11 +44,14 @@ Copy-Item .env.example .env
 Preencha no `.env`, sem versioná-lo:
 
 ```dotenv
+DB_TARGET=<local-ou-neon>
 DATABASE_URL=<connection-string-pooled-do-Neon>
 NEON_DATABASE_URL=<connection-string-direta-do-Neon>
 LOCAL_DATABASE_URL=<connection-string-do-PostgreSQL-local>
 DASHBOARD_AUTH_SECRET=<segredo-aleatorio-forte>
 ```
+
+`DB_TARGET` escolhe o banco do dashboard. Os scripts de cópia não dependem dele.
 
 Os scripts carregam o `.env` automaticamente sem substituir variáveis já
 definidas no processo. A precedência é:
@@ -56,6 +59,20 @@ definidas no processo. A precedência é:
 1. argumento `--neon-url`;
 2. `NEON_DATABASE_URL`;
 3. `DATABASE_URL`.
+
+Uma variável que aponte para este computador (`localhost`) é ignorada.
+
+## Proteções dos scripts
+
+- A cópia é recusada quando os dois endereços levam ao mesmo banco ou quando o
+  endereço do Neon é deste computador. Ela começa esvaziando o destino, e sem
+  essa verificação os dados seriam apagados sem ter de onde copiar.
+- Tudo acontece em uma única transação. Se a conexão cair no meio, o destino
+  continua com os dados que tinha.
+- Uma origem sem dados não substitui o destino.
+- As OS digitadas na filial (`servicos_executados_manutencao_filial`) só são
+  copiadas para um destino que não tenha nenhuma, porque o número da OS vem do
+  `id`. Se os dois lados tiverem OS, o script avisa e mantém as do destino.
 
 ## Acrescentar somente linhas ausentes
 
@@ -71,16 +88,15 @@ Depois de conferir as contagens, execute explicitamente:
 python scripts\append_missing_local_to_neon.py --adicionar-dados
 ```
 
-Esse fluxo preserva as linhas existentes no Neon e acrescenta apenas as linhas
-que faltam segundo as colunas de comparação do script.
+Esse fluxo preserva as linhas existentes no Neon e acrescenta apenas as
+combinações que faltam. Quando a mesma combinação existe nos dois bancos com
+quantidades diferentes, o script informa quantas são e não as altera.
 
 Tabelas processadas:
 
 - `public.base_historica_manutencao`;
-- `public.servicos_executados`.
-
-Ao final de uma execução real, a sequência
-`base_historica_manutencao_id_seq` é sincronizada.
+- `public.servicos_executados`;
+- `public.servicos_executados_manutencao_filial`, com a restrição acima.
 
 ## Substituir as tabelas do Neon
 
@@ -90,8 +106,9 @@ Prévia das contagens:
 python scripts\migrate_local_to_neon.py
 ```
 
-A execução abaixo trunca as tabelas de destino antes da cópia. Use somente
-quando a substituição integral for realmente desejada:
+A execução abaixo troca todos os dados do Neon pelos locais, inclusive os
+lançamentos feitos direto no Neon. Use somente quando a substituição integral
+for realmente desejada:
 
 ```powershell
 python scripts\migrate_local_to_neon.py --executar --substituir-tabelas-neon
@@ -105,7 +122,7 @@ Prévia das contagens:
 python scripts\neon_to_local.py
 ```
 
-A execução abaixo trunca as tabelas locais antes da cópia:
+A execução abaixo troca todos os dados locais pelos do Neon:
 
 ```powershell
 python scripts\neon_to_local.py --executar --substituir-tabelas-local

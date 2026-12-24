@@ -7,6 +7,7 @@ from typing import Any
 import pandas as pd
 
 from dashboard.pracas import enriquecer_dataframe_pracas
+from dashboard.utils_otimizacoes import aplicar_em_valores_unicos
 
 ANO_DATA_MINIMO = 1900
 ANO_DATA_MAXIMO = 2100
@@ -40,6 +41,27 @@ COLUNAS_SERVICOS_OBRIGATORIAS = [
     for coluna in COLUNAS_SERVICOS_EXECUTADOS
     if coluna not in COLUNAS_SERVICOS_OPCIONAIS
 ]
+
+GARANTIR_TABELA_SERVICOS_SQL = """
+CREATE TABLE IF NOT EXISTS public.servicos_executados (
+    "DATA" text,
+    "ID_CONTRATO" text,
+    "CONTRATO" text,
+    "ID_EQUIPAMENTO" text,
+    "EQUIPAMENTO" text,
+    "ID_OPERADORA" text,
+    "OPERADORA" text,
+    "ID_SERVICO_EXECUTADO" text,
+    "SERVIC_EXECUTADO" text,
+    "QTD_SERVICO" text
+);
+
+ALTER TABLE public.servicos_executados
+    ADD COLUMN IF NOT EXISTS "DATA_COMPETENCIA" date,
+    ADD COLUMN IF NOT EXISTS "PRACA" text,
+    ADD COLUMN IF NOT EXISTS "NOME_PRACA" text,
+    ADD COLUMN IF NOT EXISTS "COORDENACAO" text;
+"""
 
 ALIASES_SERVICOS_EXECUTADOS = {
     "DATA": ["DATA", "DT", "DATA_REF"],
@@ -118,6 +140,10 @@ def colunas_ausentes_servicos(df: pd.DataFrame) -> list[str]:
 
 
 def converter_datas_servicos(valores: pd.Series) -> pd.Series:
+    return aplicar_em_valores_unicos(valores, _converter_datas_servicos)
+
+
+def _converter_datas_servicos(valores: pd.Series) -> pd.Series:
     texto = valores.fillna("").astype(str).str.strip()
     texto = texto.mask(texto.str.lower().isin(["", "nan", "nat", "none", "null"]), "")
 

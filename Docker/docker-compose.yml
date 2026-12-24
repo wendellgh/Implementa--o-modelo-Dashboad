@@ -11,6 +11,7 @@ services:
     env_file:
       - ../.env
     environment:
+      DB_TARGET: ${DB_TARGET:-local}
       DATABASE_URL: ${DATABASE_URL:-}
       NEON_DATABASE_URL: ${NEON_DATABASE_URL:-}
       DB_HOST: postgres
@@ -21,7 +22,9 @@ services:
       DB_SSLMODE: disable
       ORACLE_CLIENT_LIB_DIR: /opt/oracle/instantclient
     ports:
-      - "8503:8503"
+      # O Streamlit escuta na 8501 dentro do container; a 8501 do computador fica
+      # livre para rodar o app sem Docker.
+      - "8503:8501"
     volumes:
       - ../Python:/app/Python
       - ../Importacoes:/app/Importacoes:ro
@@ -38,7 +41,8 @@ services:
       POSTGRES_USER: app_user
       POSTGRES_PASSWORD: app123
     ports:
-      - "5432:5432"
+      # So este computador acessa: a senha padrao esta no repositorio.
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ../app_db_utf8.sql:/docker-entrypoint-initdb.d/01-app_db_utf8.sql:ro
@@ -57,7 +61,7 @@ services:
       PGADMIN_DEFAULT_EMAIL: admin@admin.com
       PGADMIN_DEFAULT_PASSWORD: admin123
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     depends_on:
       postgres:
         condition: service_healthy

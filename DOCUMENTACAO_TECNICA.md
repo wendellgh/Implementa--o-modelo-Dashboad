@@ -1,358 +1,94 @@
-# Documentação Técnica — Dashboard de Manutenção (Streamlit + PostgreSQL)
+# Documentação técnica
 
-## 1) Visão geral
+Como o dashboard funciona por dentro. Para instalar, configurar e carregar dados, veja o `README`.
 
-Este repositório implementa um dashboard em **Streamlit** para monitoramento de indicadores de manutenção por equipamento, usando dados vindos de um banco **PostgreSQL**.
+Os arquivos `OTIMIZACOES_RECOMENDADAS.md`, `IMPLEMENTACAO_COMPLETA.md` e `EXEMPLOS_REFATORACAO.md` são registros de junho de 2026 e não descrevem o código atual.
 
-A aplicação principal:
-- configura a página;
-- consulta duas visões SQL (`vw_dashboard_resumo` e `vw_dashboard_evolucao_mensal`);
-- calcula KPIs globais;
-- permite filtro por equipamento;
-- renderiza gráficos e tabela.
-
-Arquivos centrais:
-- `Python/app.py`: ponto de entrada da aplicação.
-- `Python/dashboard/*.py`: módulos de configuração, acesso a dados, regras de negócio e visualização.
-- `Docker/docker-compose.yml`: infraestrutura local de Streamlit + PostgreSQL + pgAdmin.
-- `Docker/Dockerfile`: imagem Docker da aplicação Streamlit.
-- `importacaoCSV.py`: script de carga em lote de CSV para tabela histórica.
-
----
-
-## 2) Estrutura do projeto
+## Fluxo dos dados
 
 ```text
-.
-├── Basehistorica.csv
-├── Docker/
-│   ├── Dockerfile
-│   └── docker-compose.yml
-├── importacaoCSV.py
-├── Python/
-│   ├── app.py
-│   ├── requirements.txt
-│   └── dashboard/
-│       ├── __init__.py
-│       ├── config.py
-│       ├── data.py
-│       ├── database.py
-│       ├── filters.py
-│       ├── metrics.py
-│       ├── tables.py
-│       └── visualizations.py
-└── README
+Oracle (DESTBOAD) ─► saida_oracle_destboad.csv ─┬─► servicos_executados.csv ─► servicos_executados ─┐
+                                                └─► OS e Análise de Falhas ─────────────────────────┤
+CSV externo (bsa_serv_exce.csv) ───────────────────────────────────────────► servicos_executados ───┤
+Basehistorica.csv e página Entrada de Dados ───────────────────────────────► base_historica_manutencao ─► Dashboard
+Página Serviços Executados – Manutenção Filial ────────────► servicos_executados_manutencao_filial ─┘
 ```
 
----
+O gráfico de serviços vem do banco. As OS por cliente e a Análise de Falhas são lidas direto do CSV bruto do Oracle.
 
-## 3) Fluxo de execução da aplicação
+## Módulos
 
-### 3.1 Entrada (`Python/app.py`)
+| Arquivo | Responsabilidade |
+|---|---|
+| `Python/app.py` | Páginas e telas de carga |
+| `dashboard/filters.py` | Barra lateral, navegação, permissões por página e filtros |
+| `dashboard/data.py` | Leitura do banco e do CSV do Oracle, e os resumos usados pelos gráficos |
+| `dashboard/visualizations.py`, `tables.py`, `metrics.py`, `styles.py` | Gráficos, tabelas, indicadores e temas |
+| `dashboard/analise_falhas.py` | Página Análise de Falhas |
+| `dashboard/data_entry.py` | Página Entrada de Dados |
+| `dashboard/manutencao_filial_teste.py`, `servicos_manutencao_filial.py` | OS digitadas na filial: tela e banco |
+| `dashboard/carga.py` | Regras comuns às cargas: chave de cada registro, gravação e leitura dos CSVs |
+| `dashboard/servicos_executados_schema.py` | Colunas, nomes alternativos e datas de `servicos_executados` |
+| `dashboard/pracas.py` | Praça e coordenação de cada contrato |
+| `dashboard/database.py`, `ambiente.py` | Escolha do banco e leitura dos `.env` |
+| `dashboard/auth.py`, `senhas.py`, `config.py` | Login, hash das senhas e usuários |
+| `Oracle/` | Consulta ao Oracle, CSV bruto e transformação em serviços executados |
+| `Importacoes/`, `scripts/` | Cargas e cópias pela linha de comando |
 
-A função `main()` executa a sequência:
-1. `st.set_page_config(**PAGE_CONFIG)` para layout/título da página.
-2. `st.title(APP_TITLE)` para o cabeçalho.
-3. tentativa de carregar os dois DataFrames via `carregar_dados()`.
-4. tratamento de erro com `st.error(...)` + `st.stop()` se falhar conexão/consulta.
-5. se `df_resumo` vier vazio, exibe aviso e para execução.
-6. cálculo dos KPIs (`calcular_kpis`) e renderização (`render_kpis`).
-7. aplicação de filtro por equipamento (`aplicar_filtro_equipamento`).
-8. renderização de gráficos de resumo e evolução.
-9. renderização da tabela final.
+Uma página nova entra em três lugares: `NAVIGATION_GROUPS` em `filters.py` e, em `app.py`, uma função `_render_pagina_*` registrada em `PAGINAS_COM_BASE_HISTORICA` ou `PAGINAS_SEM_BASE_HISTORICA`. As do segundo grupo abrem mesmo com a base histórica vazia ou fora do ar.
 
-### 3.2 Camadas lógicas
+## Regras das cargas
 
-O desenho atual pode ser entendido em camadas:
-- **Configuração** (`config.py`): parâmetros estáticos (DB, queries, título, layout).
-- **Infra de banco** (`database.py`): criação do `Engine` SQLAlchemy.
-- **Acesso a dados** (`data.py`): leitura SQL e transformação mínima de datas.
-- **Domínio/KPIs** (`metrics.py`): regras de cálculo.
-- **Interação/filtro** (`filters.py`): widget Streamlit e recorte de DataFrames.
-- **Apresentação** (`visualizations.py` e `tables.py`): gráficos e tabela.
+### O que identifica um registro
 
----
+| Tabela | Chave |
+|---|---|
+| `base_historica_manutencao` | mês, contrato, operadora e equipamento |
+| `servicos_executados` | mês, data, contrato, equipamento, operadora e serviço |
 
-## 4) Detalhamento por módulo
+A comparação usa os códigos. O nome só entra quando o código está vazio, porque a grafia muda de uma carga para outra. Quantidade, frota e percentual ficam fora da chave: incluí-los faz uma quantidade corrigida entrar como linha nova e contar em dobro.
 
-## 4.1 `dashboard/config.py`
+### Origem dos serviços
 
-Centraliza constantes do app:
-- `PAGE_CONFIG`: título do browser e layout (`wide`).
-- `APP_TITLE`: título exibido no dashboard.
-- `DB_SETTINGS`: credenciais e endpoint de conexão (`app_user/app123@localhost:5432/app_db`).
-- `RESUMO_QUERY`: `select * from vw_dashboard_resumo order by equipamento`.
-- `EVOLUCAO_QUERY`: `select * from vw_dashboard_evolucao_mensal order by mes, equipamento`.
+`servicos_executados` guarda duas origens, reconhecidas pelo formato de `ID_CONTRATO`: só números (`000059`) vieram do Oracle; letras e números (`COT1`), do CSV externo. Substituir os meses de uma nunca apaga a outra.
 
-**Impacto:** mudanças aqui afetam toda a aplicação (ex.: troca de banco, renomear views, etc.).
+### Data do serviço
 
-## 4.2 `dashboard/database.py`
+A competência é o mês de `FECHAMENTO_OS`. Se ele estiver vazio, inválido ou no futuro, vale `ABERTURA_OS`, e depois `MES` e `ANO`. Uma data de fechamento futura é erro de digitação na origem e jogaria o serviço em um mês fora de todos os totais.
 
-- Constrói uma URL SQLAlchemy no formato `postgresql+psycopg2://...`.
-- Usa `@st.cache_resource` para manter o objeto `Engine` em cache entre reruns do Streamlit.
+### Transação
 
-**Benefício:** evita recriar conexão a cada interação do usuário, reduzindo overhead.
+Cada carga roda em uma transação e bloqueia outras gravações na tabela enquanto isso. As leituras do dashboard continuam. Se algo falhar, o banco fica como estava.
 
-## 4.3 `dashboard/data.py`
+## CSV bruto do Oracle
 
-Tem três funções:
-- `carregar_resumo()`: executa `RESUMO_QUERY`.
-- `carregar_evolucao()`: executa `EVOLUCAO_QUERY` e converte coluna `mes` para datetime.
-- `carregar_dados()`: retorna tupla `(df_resumo, df_evolucao)`.
+- `Oracle/arquivo_destboad.py` grava em um arquivo temporário e só troca o definitivo no fim.
+- Uma consulta com filtro de data substitui no arquivo apenas as OS abertas desde a data escolhida. As mais antigas continuam lá, sem as mudanças feitas no Oracle depois da última consulta completa.
+- Um arquivo com trechos zerados, resultado de falha no disco, é recusado. Sem essa verificação, as linhas perdidas sumiriam dos totais sem nenhum aviso.
 
-`@st.cache_data` é usado nas leituras para evitar reconsulta desnecessária.
+## Escolha do banco
 
-## 4.4 `dashboard/metrics.py`
+Com `DB_TARGET=local` ou `neon`, só são aceitos endereços daquele destino. Se não houver nenhum para o Neon, o app mostra um erro em vez de usar outro banco. Sem `DB_TARGET`, caso do Streamlit Cloud, vale a primeira URL configurada.
 
-### `calcular_kpis(df_resumo, df_evolucao_mensal)`
-Calcula:
-- `entrada_media_mensal`: média mensal de `total_qtd` a partir de `df_evolucao_mensal`;
-- `total_qtd`: soma de `total_qtd`;
-- `total_frota`: soma de `total_frota`;
-- `percentual_geral`: `(total_qtd / total_frota) * 100`, com proteção de divisão por zero.
+Para o banco local, vale `DATABASE_URL` se apontar para este computador, depois `LOCAL_DATABASE_URL` e, por último, `DB_HOST`, `DB_USER` e as outras `DB_*`. No Docker, `DB_HOST=postgres` vem antes de `LOCAL_DATABASE_URL`, porque ali `localhost` é o próprio container do app.
 
-### `render_kpis(kpis)`
-Renderiza 5 cards (colunas Streamlit), formatando:
-- percentuais com 2 casas;
-- totais inteiros com separador de milhar.
+Cada variável é procurada nesta ordem: `secrets.toml`, variáveis do processo, `.env` da raiz e `Python/.env`.
 
-## 4.5 `dashboard/filters.py`
+## Login
 
-- Monta lista de equipamentos com opção inicial `Todos`.
-- Exibe `st.selectbox("Filtrar equipamento", ...)`.
-- Se `Todos`, retorna cópia dos DataFrames originais.
-- Caso contrário, filtra ambos os DataFrames pela coluna `equipamento`.
+- As senhas são guardadas como hash scrypt, em `config.py` ou em `DASHBOARD_SENHA_HASH_<USUARIO>`.
+- O login fica em um cookie assinado com `DASHBOARD_AUTH_SECRET`, válido por 12 horas (`DASHBOARD_AUTH_TTL_HOURS`).
+- Trocar a senha ou o segredo invalida os logins anteriores.
 
-## 4.6 `dashboard/visualizations.py`
+## Cache
 
-Renderiza 3 gráficos Plotly:
-1. **Barras agrupadas** de `total_qtd` vs `total_frota` por `equipamento`.
-2. **Barras de percentual** (`percentual_recalculado`) por `equipamento` com texto no topo.
-3. **Linha temporal** da evolução mensal (`percentual_qtd_x_frota`) por `mes` e `equipamento`.
+| Dado | Validade |
+|---|---|
+| Tabelas do banco | 30 minutos, ou até a próxima carga feita pela tela |
+| CSV bruto e Análise de Falhas | Até o arquivo mudar |
 
-Se o DataFrame de evolução estiver vazio, mostra `st.info(...)` e não tenta plotar.
+`carregar_destboad_bruto` e `carregar_analise_falhas_por_os` devolvem o mesmo objeto para todas as sessões, para não copiar centenas de megabytes a cada clique. Quem os usa não pode alterá-los: copie antes.
 
-## 4.7 `dashboard/tables.py`
+## Testes
 
-- Exibe subtítulo e `st.dataframe` com os dados filtrados de resumo.
-
----
-
-## 5) Dependências e infraestrutura
-
-## 5.1 Dependências Python
-
-Definidas em `Python/requirements.txt`:
-- `streamlit`
-- `pandas`
-- `plotly`
-- `sqlalchemy`
-- `psycopg2-binary`
-
-## 5.2 Docker Compose
-
-`Docker/docker-compose.yml` sobe:
-- **Streamlit** (`streamlit_app`) em `localhost:8501`.
-- **PostgreSQL 16** (`postgres_app`) em `localhost:5432`.
-- **pgAdmin 4** (`pgadmin_app`) em `localhost:8080`.
-
-Com volume nomeado `postgres_data` para persistência. O projeto Compose mantém o nome interno `dados_docker` para reaproveitar containers/volumes existentes após a renomeação da pasta.
-
----
-
-## 6) Modelo de dados esperado pelo dashboard
-
-A aplicação não lê diretamente uma tabela bruta; ela depende de **duas views já prontas** no banco:
-- `vw_dashboard_resumo`
-- `vw_dashboard_evolucao_mensal`
-
-Pelos usos no código, o dashboard espera pelo menos:
-
-### Para `vw_dashboard_resumo`
-- `equipamento`
-- `total_qtd`
-- `total_frota`
-- `media_percentual`
-- `percentual_recalculado`
-
-### Para `vw_dashboard_evolucao_mensal`
-- `mes`
-- `equipamento`
-- `percentual_qtd_x_frota`
-
-Se qualquer coluna faltar ou tiver nome diferente, haverá erro em cálculo ou visualização.
-
----
-
-## 7) Script de importação (`importacaoCSV.py`)
-
-Esse script é um pipeline de carga histórica de CSV para PostgreSQL.
-
-Etapas:
-1. conecta no banco via SQLAlchemy;
-2. lê CSV em lotes (`chunksize=5000`);
-3. renomeia colunas do arquivo para padrão técnico;
-4. converte data Excel serial (`origin="1899-12-30"`) para data;
-5. normaliza percentual removendo `%` e trocando vírgula por ponto;
-6. converte `frota` e `qtd` para inteiro;
-7. faz `strip` em campos textuais;
-8. no modo de acrescentar, compara cada chunk com as linhas já existentes no banco e grava somente as linhas ausentes com `to_sql(..., if_exists="append")`.
-
-**Observação importante:** o caminho de arquivo CSV está hardcoded para Windows (`d:\Code\...`). Para uso em outros ambientes, substitua por caminho relativo/variável de ambiente.
-
----
-
-## 7.1) Carga complementar de `servicos_executados`
-
-A tabela `servicos_executados` pode receber dados de duas origens:
-- Oracle, via `Python/Oracle/servicos_executados_pipeline.py`;
-- CSV antigo `Importacoes/bsa_serv_exce.csv`, via `Importacoes/importa_servicos_executados.py`.
-
-As duas origens passam pela normalização comum em `Python/dashboard/servicos_executados_schema.py`. Isso garante que, independentemente do cabeçalho original, o banco receba sempre o mesmo contrato de colunas:
-
-```text
-DATA
-DATA_COMPETENCIA
-ID_CONTRATO
-CONTRATO
-ID_EQUIPAMENTO
-EQUIPAMENTO
-ID_OPERADORA
-OPERADORA
-ID_SERVICO_EXECUTADO
-SERVIC_EXECUTADO
-QTD_SERVICO
-```
-
-### Fluxo recomendado
-
-Use o Oracle para carregar os períodos/serviços disponíveis nessa origem. Depois use o CSV antigo para complementar períodos ou serviços que não existam no Oracle.
-
-Na tela **Dados da Manutenção - Oracle**, o campo **Modo de carga no banco** oferece três comportamentos:
-- `Acrescentar somente ausentes`: compara o CSV com o banco e insere apenas registros que ainda não existem. É o modo recomendado para complementar meses novos, por exemplo adicionar Maio quando o banco já tem dados até Abril.
-- `Substituir periodos do CSV`: remove apenas os períodos presentes no CSV gerado e insere esses períodos novamente. Use quando quiser recarregar/corrigir meses específicos.
-- `Substituir toda a tabela servicos_executados`: limpa toda a tabela antes da carga. Use apenas quando a intenção for reconstruir a tabela inteira.
-
-Na mesma tela, a seção **Importar CSV externo** facilita a carga de dados que vêm de fora do Oracle. Ela permite:
-- enviar um CSV pelo navegador;
-- ou, se nenhum arquivo for enviado, carregar o arquivo padrão `Importacoes/bsa_serv_exce.csv`.
-
-O botão **Carregar CSV externo no banco** usa o mesmo **Modo de carga no banco** selecionado acima.
-
-A seção **Teste: importar Basehistorica.csv** permite carregar dados de teste para a tabela `base_historica_manutencao`. Ela também aceita upload pelo navegador ou usa o arquivo padrão `Importacoes/Basehistorica.csv`.
-
-Essa carga tem modo próprio:
-- `Acrescentar somente ausentes da Basehistorica`: compara o CSV com o banco e insere apenas registros que ainda não existem;
-- `Substituir periodos da Basehistorica`: remove apenas os períodos presentes no CSV e insere esses períodos novamente;
-- `Substituir toda a tabela base_historica_manutencao`: limpa toda a tabela histórica antes da carga.
-
-Para importar o CSV antigo acrescentando somente o que ainda não existe no banco:
-
-```powershell
-python Importacoes\importa_servicos_executados.py
-```
-
-Esse modo compara o CSV com a tabela e insere somente as linhas ausentes. Os demais períodos, inclusive os carregados pelo Oracle, são preservados.
-
-Para deixar essa intenção explícita, use o parâmetro em português:
-
-```powershell
-python Importacoes\importa_servicos_executados.py --adicionar-dados
-```
-
-O parâmetro antigo `--append` continua funcionando como apelido.
-
-Para substituir somente os meses presentes no CSV:
-
-```powershell
-python Importacoes\importa_servicos_executados.py --replace-periods
-```
-
-Para limpar toda a tabela e recarregar somente pelo CSV antigo:
-
-```powershell
-python Importacoes\importa_servicos_executados.py --replace-table
-```
-
-Use `--replace-table` apenas quando a intenção for substituir completamente a tabela `servicos_executados`.
-
-Para sincronizar do Postgres local para o Neon sem apagar dados já existentes no Neon:
-
-```powershell
-python scripts\append_missing_local_to_neon.py --adicionar-dados
-```
-
-Esse script compara as tabelas entre os bancos e insere somente as linhas ausentes no Neon.
-
-Para substituir completamente as tabelas do Neon pelos dados locais:
-
-```powershell
-python scripts\migrate_local_to_neon.py --executar --substituir-tabelas-neon
-```
-
-Para substituir completamente o banco local pelo Neon:
-
-```powershell
-python scripts\neon_to_local.py --executar --substituir-tabelas-local
-```
-
----
-
-## 8) Pontos fortes atuais
-
-- Código modular e legível, com separação por responsabilidade.
-- Uso apropriado de cache do Streamlit (`cache_data` e `cache_resource`).
-- Tratamento básico de erro no carregamento inicial.
-- Visualizações objetivas para acompanhamento operacional.
-
----
-
-## 9) Limitações e melhorias recomendadas
-
-1. **Credenciais em código-fonte**
-   - mover `DB_SETTINGS` para variáveis de ambiente (`.env`) e `st.secrets`.
-
-2. **Dependência rígida de nomes de colunas/views**
-   - validar schema na inicialização e mostrar mensagem orientativa.
-
-3. **Qualidade de dados**
-   - incluir validações (nulos, tipos esperados, intervalos) antes de calcular KPIs.
-
-4. **Filtro único**
-   - expandir para filtros por período, contrato e operadora.
-
-5. **Observabilidade**
-   - adicionar logging estruturado para falhas de conexão e consultas lentas.
-
-6. **Script de importação não portátil**
-   - parametrizar caminho, encoding e tabela por CLI/ENV.
-
----
-
-## 10) Como executar localmente (resumo rápido)
-
-1. Subir banco e aplicação:
-```bash
-docker compose -f Docker/docker-compose.yml up -d --build
-```
-
-2. Acessar o app:
-```text
-http://localhost:8501
-```
-
----
-
-## 11) Checklist para evoluir sem quebrar o dashboard
-
-Quando alterar consultas ou schema do banco:
-- [ ] manter nomes de colunas usados em `metrics.py`, `filters.py` e `visualizations.py`;
-- [ ] garantir que `mes` continue parseável para datetime;
-- [ ] validar se os gráficos aceitam os novos tipos de dados;
-- [ ] revisar se KPI global continua fazendo sentido com o novo modelo;
-- [ ] limpar cache do Streamlit após mudanças estruturais.
-
-Quando alterar UI:
-- [ ] preservar fluxo: KPI → filtro → gráficos → tabela;
-- [ ] tratar estado vazio para qualquer novo gráfico/tabela;
-- [ ] manter nomenclatura de métricas coerente com o negócio.
+Ficam em `Python/tests`. Os que começam com `test_integracao_` usam bancos temporários no servidor de `TEST_DATABASE_URL` e são pulados sem ela. `test_integracao_paginas.py` abre todas as páginas nos dois temas e serve de conferência rápida depois de qualquer mudança.

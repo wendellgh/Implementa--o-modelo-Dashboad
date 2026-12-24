@@ -1,9 +1,19 @@
 import json
+import re
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
 import pandas as pd
 
+from Oracle.arquivo_destboad import (
+    CSV_DESTBOAD_BRUTO,
+    ORACLE_DIR,
+    ArquivoDestboadError,
+    gravar_csv_atomico,
+    ler_csv_destboad,
+    mesclar_com_historico,
+)
 from Oracle.conexao_oracle import get_oracle_engine
 from Oracle.consultas_oracle import (
     QUERY_DESTBOAD,
@@ -12,36 +22,35 @@ from Oracle.consultas_oracle import (
     QUERY_OS_NO_PERIODO,
 )
 
-ORACLE_DIR = Path(__file__).resolve().parent
-
-DEFAULT_DESTBOAD_CSV = ORACLE_DIR / "saida_oracle_destboad.csv"
 DEFAULT_OS_BHZ_CSV = ORACLE_DIR / "saida_oracle_os_bhz.csv"
+
+COMANDOS_BLOQUEADOS_REGEX = re.compile(
+    r"\b(insert|update|delete|drop|alter|truncate|merge|create|grant|revoke)\b"
+)
+
+
+@dataclass(frozen=True)
+class AtualizacaoDestboad:
+    """Base completa gravada no CSV e quantos registros vieram da consulta."""
+
+    caminho: Path
+    dados: pd.DataFrame
+    registros_consultados: int
 
 
 def validar_select(sql: str) -> None:
     sql_limpo = sql.strip().lower()
-
-    comandos_bloqueados = [
-        "insert",
-        "update",
-        "delete",
-        "drop",
-        "alter",
-        "truncate",
-        "merge",
-        "create",
-    ]
 
     if not sql_limpo.startswith("select"):
         raise ValueError(
             "Somente consultas SELECT sao permitidas no Oracle."
         )
 
-    for comando in comandos_bloqueados:
-        if comando in sql_limpo:
-            raise ValueError(
-                f"Comando bloqueado no Oracle: {comando}"
-            )
+    comando = COMANDOS_BLOQUEADOS_REGEX.search(sql_limpo)
+    if comando:
+        raise ValueError(
+            f"Comando bloqueado no Oracle: {comando.group(1)}"
+        )
 
 
 def limpar_registro(registro: dict) -> dict:
@@ -59,15 +68,11 @@ def limpar_registro(registro: dict) -> dict:
 def limpar_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     df_limpo = df.copy()
 
-    colunas_texto = df_limpo.select_dtypes(
-        include=["object", "string"]
-    ).columns
-
-    for coluna in colunas_texto:
+    for coluna in df_limpo.select_dtypes(include=["string"]).columns:
+        df_limpo[coluna] = df_limpo[coluna].str.strip()
+    for coluna in df_limpo.select_dtypes(include=["object"]).columns:
         df_limpo[coluna] = df_limpo[coluna].map(
-            lambda valor: valor.strip()
-            if isinstance(valor, str)
-            else valor
+            lambda valor: valor.strip() if isinstance(valor, str) else valor
         )
 
     return df_limpo
@@ -105,24 +110,14 @@ def consultar_oracle_dataframe(
 
     validar_select(sql)
 
-    engine = get_oracle_engine()
+    with get_oracle_engine().connect() as conexao:
+        df = pd.read_sql(
+            sql,
+            conexao,
+            params=params,
+        )
 
-    try:
-        with engine.connect() as conexao:
-
-            df = pd.read_sql(
-                sql,
-                conexao,
-                params=params,
-            )
-
-        if df.empty:
-            return df
-
-        return limpar_dataframe(df)
-
-    except Exception:  # noqa: TRY203
-        raise
+    return df if df.empty else limpar_dataframe(df)
 
 
 def consultar_oracle_json(
@@ -176,29 +171,6 @@ def consultar_destboad_dataframe(
     )
 
 
-def carregar_destboad_csv_dataframe(
-    caminho_csv: str | Path | None = None,
-) -> pd.DataFrame:
-
-    caminho = (
-        Path(caminho_csv)
-        if caminho_csv
-        else DEFAULT_DESTBOAD_CSV
-    )
-
-    if not caminho.is_file():
-        raise FileNotFoundError(
-            f"Arquivo Oracle não encontrado: {caminho}"
-        )
-
-    return pd.read_csv(
-        caminho,
-        encoding="utf-8-sig",
-        dtype=str,
-        low_memory=False,
-    )
-
-
 def consultar_os_no_periodo_dataframe(
     data_inicio: date | datetime,
     data_fim: date | datetime,
@@ -222,30 +194,42 @@ def consultar_os_bhz_dataframe() -> pd.DataFrame:
     )
 
 
-def gerar_destboad_csv(
-    caminho_saida: str | Path | None = None,
+def atualizar_destboad_csv(
+    caminho_saida: str | Path = CSV_DESTBOAD_BRUTO,
     data_inicio: date | datetime | None = None,
-) -> Path:
+) -> AtualizacaoDestboad:
+    """Consulta o Oracle e mantém no CSV a base completa.
 
-    caminho = (
-        Path(caminho_saida)
-        if caminho_saida
-        else DEFAULT_DESTBOAD_CSV
+    Com ``data_inicio``, o resultado é só um pedaço da base: ele substitui as OS
+    do mesmo período no arquivo e preserva as anteriores. Sem registros, o arquivo
+    atual não é alterado.
+    """
+    caminho = Path(caminho_saida)
+    historico = None
+    if data_inicio is not None:
+        # Antes da consulta, que e demorada: sem historico, o filtro nao serve.
+        if not caminho.is_file():
+            raise ArquivoDestboadError(
+                "Ainda não há uma base completa salva para receber só as OS novas. "
+                "Faça a primeira consulta sem o filtro de data."
+            )
+        historico = ler_csv_destboad(caminho)
+
+    novos = consultar_destboad_dataframe(data_inicio=data_inicio)
+    if novos.empty:
+        raise ArquivoDestboadError(
+            "O Oracle não devolveu nenhuma OS para esta consulta. O arquivo e o "
+            "banco foram mantidos como estavam."
+        )
+
+    dados = (
+        novos
+        if historico is None
+        else mesclar_com_historico(novos, historico, data_inicio)
     )
-
-    caminho.parent.mkdir(
-        parents=True,
-        exist_ok=True,
+    gravar_csv_atomico(dados, caminho)
+    return AtualizacaoDestboad(
+        caminho=caminho,
+        dados=dados,
+        registros_consultados=len(novos),
     )
-
-    df = consultar_destboad_dataframe(
-        data_inicio=data_inicio
-    )
-
-    df.to_csv(
-        caminho,
-        index=False,
-        encoding="utf-8-sig",
-    )
-
-    return caminho

@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable
 from typing import Any
 
 import pandas as pd
+
+from dashboard.utils_otimizacoes import aplicar_em_valores_unicos
 
 COORDENACAO_SEM_MAPEAMENTO = "SEM COORDENACAO"
 COORDENACAO_INATIVA = "INATIVA"
@@ -204,6 +207,10 @@ def obter_coordenacao_por_contrato(contrato: Any) -> str:
     return obter_coordenacao_praca(sigla) if sigla else ""
 
 
+def _mapear(valores: pd.Series, funcao: Callable[[Any], str]) -> pd.Series:
+    return aplicar_em_valores_unicos(valores, lambda unicos: unicos.map(funcao))
+
+
 def enriquecer_dataframe_contratos(
     df: pd.DataFrame,
     *,
@@ -217,9 +224,9 @@ def enriquecer_dataframe_contratos(
 
     enriquecido = df.copy()
     contratos = enriquecido[coluna_contrato]
-    enriquecido[coluna_praca] = contratos.map(obter_praca_por_contrato)
-    enriquecido[coluna_nome_praca] = contratos.map(obter_nome_praca_por_contrato)
-    enriquecido[coluna_coordenacao] = contratos.map(obter_coordenacao_por_contrato)
+    enriquecido[coluna_praca] = _mapear(contratos, obter_praca_por_contrato)
+    enriquecido[coluna_nome_praca] = _mapear(contratos, obter_nome_praca_por_contrato)
+    enriquecido[coluna_coordenacao] = _mapear(contratos, obter_coordenacao_por_contrato)
     return enriquecido
 
 
@@ -234,7 +241,7 @@ def enriquecer_dataframe_pracas(
         return df
 
     enriquecido = df.copy()
-    praca = enriquecido[coluna_praca].map(normalizar_sigla_praca)
+    praca = _mapear(enriquecido[coluna_praca], normalizar_sigla_praca)
     enriquecido[coluna_praca] = praca
 
     nome_atual = (
@@ -248,8 +255,8 @@ def enriquecer_dataframe_pracas(
         else pd.Series("", index=enriquecido.index, dtype="object")
     )
 
-    nome_mapeado = praca.map(obter_nome_praca)
-    coordenacao_mapeada = praca.map(obter_coordenacao_praca)
+    nome_mapeado = _mapear(praca, obter_nome_praca)
+    coordenacao_mapeada = _mapear(praca, obter_coordenacao_praca)
 
     enriquecido[coluna_nome_praca] = nome_mapeado.where(
         nome_mapeado.ne(""),

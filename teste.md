@@ -1,3 +1,6 @@
-### python neon_to_local.py --neon-url "postgresql+psycopg2://neondb_owner:npg_GfTjZ3CpS0Hy@ep-lively-water-acsdt1ns-pooler.sa-east-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require" --executar --substituir-tabelas-local
+### python neon_to_local.py --executar --substituir-tabelas-local
 
-Executar no POWERSHELL - Para definir e migrar do neon para o local.
+Executar no POWERSHELL, dentro da pasta scripts - Para definir e migrar do neon para o local.
+Os dados do banco local são trocados pelos do Neon. Sem os parâmetros, o comando só mostra as contagens.
+
+O endereço e a senha do Neon vêm do arquivo .env. Não escreva a senha aqui: este arquivo vai para o GitHub.
