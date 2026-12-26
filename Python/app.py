@@ -22,6 +22,7 @@ from dashboard.config import (
     PAGE_CONFIG,
     SERVICOS_EXECUTADOS_MENU_ITEM,
 )
+from dashboard.dashboard_2 import render_dashboard_2
 from dashboard.data import (
     MOTIVO_ORCAMENTO_SEM_ITEM_BASE,
     MOTIVO_PENDENCIA_ITEMIZACAO,
@@ -32,7 +33,6 @@ from dashboard.data import (
     carregar_os_no_periodo,
     carregar_servicos_com_status,
     carregar_servicos_executados_oracle,
-    contar_orcamentos,
     limpar_cache_servicos_executados,
     montar_equipamentos_por_contrato,
     montar_equipamentos_por_operadora,
@@ -40,7 +40,6 @@ from dashboard.data import (
     montar_frota_contrato_por_mes,
     montar_manutencao_por_contrato,
     montar_manutencao_por_operadora,
-    montar_manutencao_por_praca,
     montar_os_por_cliente,
     montar_resumo_equipamento,
     montar_servicos_executados_por_tipo,
@@ -58,7 +57,6 @@ from dashboard.metrics import (
     calcular_kpis,
     render_indicadores_servicos_executados,
     render_kpis,
-    render_kpis_ocorrencias,
 )
 from dashboard.styles import aplicar_estilos_globais, render_titulo_principal
 from dashboard.tables import (
@@ -75,7 +73,6 @@ from dashboard.utils_otimizacoes import (
 )
 from dashboard.visualizations import (
     render_analise_operadora_charts,
-    render_dashboard_2_charts,
     render_dashboard_charts,
     render_drill_down,
     render_drill_down_os,
@@ -561,36 +558,11 @@ def _render_pagina_dashboard_2() -> None:
         return
 
     filtros = render_filtros(ocorrencias, DASHBOARD_2_MENU_ITEM)
-    filtradas = aplicar_filtros(ocorrencias, filtros)
-
-    # O mes atual ainda esta incompleto e puxaria a media anual para baixo.
-    mes_atual = pd.Timestamp(datetime.now(FUSO_HORARIO_APLICACAO).date()).replace(day=1)
-    ultimo_mes = min(
-        ocorrencias["data_competencia"].max(),
-        mes_atual - pd.DateOffset(months=1),
-    )
-    evolucao_12_meses = montar_evolucao_mensal(
-        aplicar_filtros(ocorrencias, {**filtros, "periodo": None}),
-        periodo=(ultimo_mes - pd.DateOffset(months=11), ultimo_mes),
-    )
-    evolucao_periodo = montar_evolucao_mensal(filtradas, periodo=filtros["periodo"])
-
-    st.caption(
-        "Página de teste. Conta as linhas do Oracle com ABA_ITEM = 1 e o status "
-        "escolhido no filtro, no mês de abertura."
-    )
-    render_kpis_ocorrencias(
-        calcular_kpis(evolucao_periodo, evolucao_12_meses),
-        contar_orcamentos(ocorrencias, filtros),
-    )
-    st.write("")
-    render_dashboard_2_charts(
-        montar_resumo_equipamento(filtradas),
-        evolucao_12_meses,
-        evolucao_periodo,
-        montar_manutencao_por_contrato(filtradas),
-        montar_manutencao_por_praca(filtradas),
-        montar_servicos_executados_por_tipo(aplicar_filtros(servicos, filtros)),
+    render_dashboard_2(
+        ocorrencias,
+        servicos,
+        filtros,
+        datetime.now(FUSO_HORARIO_APLICACAO).date(),
     )
 
 
