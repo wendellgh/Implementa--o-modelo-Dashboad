@@ -33,6 +33,7 @@ from dashboard.data import (
     carregar_os_no_periodo,
     carregar_servicos_com_status,
     carregar_servicos_executados_oracle,
+    contar_orcamentos,
     limpar_cache_servicos_executados,
     montar_equipamentos_por_contrato,
     montar_equipamentos_por_operadora,
