@@ -87,7 +87,7 @@ NAVIGATION_GROUPS = (
         "Dashboard",
         (
             ("Resumo", "Dashboard"),
-            ("Dashboard 2 (teste)", DASHBOARD_2_MENU_ITEM),
+            ("Dados do SIGA - Dashboard", DASHBOARD_2_MENU_ITEM),
             ("Análise por equipamento", "Resumo"),
             ("Análise por operadora", "Análise por Operadora"),
             ("Tabela", "Tabela"),
