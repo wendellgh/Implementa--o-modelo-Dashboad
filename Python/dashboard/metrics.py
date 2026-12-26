@@ -118,34 +118,6 @@ TOOLTIP_ORCAMENTOS = (
 )
 
 
-def render_kpis_ocorrencias(
-    kpis: dict[str, float | int | str],
-    total_orcamentos: int,
-) -> None:
-    """Indicadores que não dependem da frota."""
-    c1, c2, c3 = st.columns(3)
-
-    with c1:
-        _render_card(
-            "Equipamentos com Entrada em Manutenção",
-            formatar_inteiro(int(kpis["total_qtd"])),
-            "⚙️",
-        )
-    with c2:
-        _render_card(
-            "Média de Manutenção Anual",
-            formatar_inteiro(int(kpis["entrada_media_mensal"])),
-            "📈",
-        )
-    with c3:
-        _render_card(
-            "Orçamentos",
-            formatar_inteiro(total_orcamentos),
-            "📝",
-            TOOLTIP_ORCAMENTOS,
-        )
-
-
 def render_indicadores_servicos_executados(
     total_servicos: int,
     total_os_periodo: int | None,

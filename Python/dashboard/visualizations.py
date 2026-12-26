@@ -58,7 +58,6 @@ OS_DRILL_NIVEL_KEY = "os_drill_down_nivel"
 OS_DRILL_OPERADORA_KEY = "os_drill_down_operadora"
 OS_DRILL_NIVEL_OPERADORAS = 1
 OS_DRILL_NIVEL_EQUIPAMENTOS = 2
-LIMITE_NOME_EQUIPAMENTO = 45
 
 
 def _tema_claro() -> bool:
@@ -1238,66 +1237,6 @@ def render_dashboard_charts(
 
     with col_anual_2, st.container(border=True):
         _render_equipamentos_contrato_chart(df_equipamentos_contrato)
-
-
-def render_dashboard_2_charts(
-    df_resumo: pd.DataFrame,
-    df_evolucao_mensal: pd.DataFrame,
-    df_evolucao_mensal_periodo: pd.DataFrame,
-    df_manutencao_cliente: pd.DataFrame,
-    df_manutencao_praca: pd.DataFrame,
-    df_servicos_resumo: pd.DataFrame,
-) -> None:
-    """Gráficos do Dashboard com as OS do Oracle no lugar da base histórica."""
-    col_top_1, col_top_2 = st.columns(2)
-    with col_top_1, st.container(border=True):
-        _render_ranking_equipamentos_chart(
-            df_resumo.assign(
-                equipamento=df_resumo["equipamento"].map(_encurtar_equipamento)
-            )
-        )
-    with col_top_2, st.container(border=True):
-        render_servicos_executados_chart(df_servicos_resumo, usar_container=False)
-
-    col_manutencao_1, col_manutencao_2 = st.columns(2)
-    with col_manutencao_1, st.container(border=True):
-        _render_manutencao_por_categoria_chart(
-            df_manutencao_cliente,
-            "contrato",
-            "Cliente",
-            "EQUIPAMENTOS EM MANUTENÇÃO POR CLIENTE",
-            "Sem OS por cliente para os filtros selecionados.",
-        )
-    with col_manutencao_2, st.container(border=True):
-        _render_manutencao_por_categoria_chart(
-            df_manutencao_praca,
-            "nome_praca",
-            "Praça",
-            "EQUIPAMENTOS EM MANUTENÇÃO POR PRAÇA",
-            "Sem OS por praça para os filtros selecionados.",
-        )
-
-    with st.container(border=True):
-        _render_manutencao_mensal_chart(df_evolucao_mensal_periodo, com_frota=False)
-
-    st.markdown("<hr>", unsafe_allow_html=True)
-    st.markdown(
-        '<div class="section-title">Gráficos anuais e variáveis</div>',
-        unsafe_allow_html=True,
-    )
-    with st.container(border=True):
-        _render_manutencao_mensal_chart(
-            df_evolucao_mensal,
-            titulo="RESUMO ANUAL - EQUIPAMENTOS EM MANUTENÇÃO",
-            com_frota=False,
-        )
-
-
-def _encurtar_equipamento(nome: str) -> str:
-    nome = " ".join(nome.split()).rstrip(" .")
-    if len(nome) <= LIMITE_NOME_EQUIPAMENTO:
-        return nome
-    return nome[: LIMITE_NOME_EQUIPAMENTO - 1].rstrip() + "…"
 
 
 def render_resumo_chart(df_resumo: pd.DataFrame) -> None:

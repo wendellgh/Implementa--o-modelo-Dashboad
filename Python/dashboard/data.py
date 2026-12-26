@@ -869,19 +869,6 @@ def montar_manutencao_por_contrato(df_filtrado: pd.DataFrame) -> pd.DataFrame:
     return manutencao_contrato
 
 
-def montar_manutencao_por_praca(df_filtrado: pd.DataFrame) -> pd.DataFrame:
-    if df_filtrado.empty:
-        return pd.DataFrame(columns=["nome_praca", "quantidade_manutencao"])
-
-    return (
-        df_filtrado[df_filtrado["nome_praca"].ne("")]
-        .groupby("nome_praca", as_index=False)
-        .agg(quantidade_manutencao=("qtd", "sum"))
-        .sort_values("quantidade_manutencao", ascending=False)
-        .head(5)
-    )
-
-
 def montar_manutencao_por_operadora(df_filtrado: pd.DataFrame) -> pd.DataFrame:
     colunas = [
         "operadora",

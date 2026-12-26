@@ -9,7 +9,7 @@ services:
     container_name: streamlit_app
     restart: always
     env_file:
-      - ../.env
+      - ../Python/.env
     environment:
       DB_TARGET: ${DB_TARGET:-local}
       DATABASE_URL: ${DATABASE_URL:-}
